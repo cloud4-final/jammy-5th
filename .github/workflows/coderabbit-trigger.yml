@@ -20,6 +20,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Trigger CodeRabbit review when OSS auto-review is skipped
         env:
@@ -31,15 +32,16 @@ jobs:
         run: |
           set -euo pipefail
 
+          # 토큰은 이 저장소만 대상으로 한 fine-grained PAT를 쓴다. classic public_repo는 토큰 주인의 모든 공개 저장소에 쓰기 권한이 생긴다.
           if [ -z "$CODERABBIT_TRIGGER_TOKEN" ]; then
             echo "::warning::CODERABBIT_TRIGGER_TOKEN secret is not configured; skipping automatic CodeRabbit trigger."
             exit 0
           fi
 
-          # CodeRabbit check-run이 기록될 때까지 최대 60초 대기
+          # CodeRabbit check-run이 완료될 때까지 최대 5분 대기
           conclusion=""
           title=""
-          for _ in $(seq 1 12); do
+          for _ in $(seq 1 60); do
             cr_info="$(gh api "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" \
               --jq '[.check_runs[] | select(.name == "CodeRabbit")] | last | "\(.conclusion // "")|\(.output.title // "")"')"
             conclusion="${cr_info%%|*}"
@@ -50,14 +52,19 @@ jobs:
             sleep 5
           done
 
+          if [ -z "$conclusion" ]; then
+            echo "::warning::CodeRabbit check did not complete within 5 minutes; no review was requested."
+            exit 0
+          fi
+
           if [ "$conclusion" != "skipped" ] || [[ "$title" != *"manual review required"* ]]; then
-            echo "CodeRabbit check is '${conclusion:-pending}' (${title}); skipping manual trigger."
+            echo "CodeRabbit check is '${conclusion}' (${title}); skipping manual trigger."
             exit 0
           fi
 
           marker="<!-- auto-coderabbit-trigger:${HEAD_SHA} -->"
           comments_bodies="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" --jq '.[].body')"
-          if printf '%s\n' "$comments_bodies" | grep -Fq "$marker"; then
+          if [[ "$comments_bodies" == *"$marker"* ]]; then
             echo "Already triggered CodeRabbit for ${HEAD_SHA}."
             exit 0
           fi
