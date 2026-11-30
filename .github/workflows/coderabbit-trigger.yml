@@ -38,10 +38,10 @@ jobs:
             exit 0
           fi
 
-          # CodeRabbit check-run이 완료될 때까지 최대 5분 대기
+          # CodeRabbit check-run이 완료될 때까지 최대 60초 대기
           conclusion=""
           title=""
-          for _ in $(seq 1 60); do
+          for _ in $(seq 1 12); do
             cr_info="$(gh api "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" \
               --jq '[.check_runs[] | select(.name == "CodeRabbit")] | last | "\(.conclusion // "")|\(.output.title // "")"')"
             conclusion="${cr_info%%|*}"
@@ -53,7 +53,7 @@ jobs:
           done
 
           if [ -z "$conclusion" ]; then
-            echo "::warning::CodeRabbit check did not complete within 5 minutes; no review was requested."
+            echo "::warning::CodeRabbit check was not found or did not complete within 60 seconds; no review was requested."
             exit 0
           fi
 
