@@ -46,3 +46,6 @@ terraform.rc
 failover_*.csv
 __pycache__/
 .venv/
+
+# Lambda zip 빌드 결과
+infra/aws/build/
