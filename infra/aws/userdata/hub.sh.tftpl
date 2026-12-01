@@ -19,6 +19,7 @@ iptables -A HUB_FWD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -A HUB_FWD -i wg2 -o wg2 -p tcp --dport 5432 -j ACCEPT
 iptables -A HUB_FWD -i wg2 -o wg2 -p tcp --dport 7422 -j ACCEPT
 iptables -A HUB_FWD -i wg2 -o wg2 -p icmp -j ACCEPT
+iptables -A HUB_FWD -i wg2 -o wg2 -s 10.21.10.0/23 -d 10.11.11.5/32 -p tcp --dport 443 -j ACCEPT
 iptables -A HUB_FWD -j DROP
 FW
 chmod +x /usr/local/bin/hub-fw
