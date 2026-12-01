@@ -2,7 +2,7 @@
 set -euxo pipefail
 hostnamectl set-hostname ${hostname}
 apt-get update
-apt-get install -y haproxy nginx wireguard-tools
+apt-get install -y haproxy nginx wireguard-tools python3-boto3
 snap install aws-cli --classic
 
 # SSM 조회: 실패 시 5회 재시도 (첫 부팅 IAM 반영 지연 대비, #46 보강①)
@@ -45,6 +45,40 @@ fi
 APPLY
 chmod +x /usr/local/bin/haproxy-apply
 /usr/local/bin/haproxy-apply || echo "haproxy-apply 실패: 나머지 부팅 계속 (#46 보강③)"
+
+# 명령 라우터 (#63): 코드·설정은 SSM, 바꾸면 Run Command로 router-apply 재실행
+cat > /etc/systemd/system/command-router.service <<'UNIT'
+[Unit]
+Description=jammy command router (#63)
+After=network-online.target
+[Service]
+EnvironmentFile=/opt/command-router/env
+ExecStart=/usr/bin/python3 /opt/command-router/command_router.py
+DynamicUser=yes
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+UNIT
+cat > /usr/local/bin/router-apply <<'RAPPLY'
+#!/bin/bash
+set -euo pipefail
+d=/opt/command-router; install -d -m 755 $d
+/usr/local/bin/ssm-get ${router_code} | cat > $d/command_router.py.new
+/usr/local/bin/ssm-get ${router_env} | cat > $d/env.new
+[ -s $d/command_router.py.new ] && [ -s $d/env.new ] || { echo "빈 값 수신, 중단" >&2; exit 1; }
+python3 -m py_compile $d/command_router.py.new
+mv $d/command_router.py.new $d/command_router.py; mv $d/env.new $d/env
+chmod 644 $d/command_router.py $d/env
+systemctl daemon-reload
+if grep -q '^TARGET_URL=.\+' $d/env; then
+  systemctl enable command-router; systemctl restart command-router
+else
+  echo "TARGET_URL 비어 있음: 라우터 정지 상태 유지" >&2; systemctl disable --now command-router || true
+fi
+RAPPLY
+chmod +x /usr/local/bin/router-apply
+/usr/local/bin/router-apply || echo "router-apply 실패: 나머지 부팅 계속"
 
 # wg-aws 개인키: placeholder면 생성·저장, 아니면 저장된 키 사용
 install -d -m 700 /etc/wireguard
