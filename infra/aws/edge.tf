@@ -37,6 +37,8 @@ resource "aws_instance" "edge" {
     wg_key_param   = aws_ssm_parameter.edge_wg_private_key[each.key].name # 자기 키 경로만
     wg_peers_param = aws_ssm_parameter.edge_wg_peers.name
     wg_address     = local.edge_wg_address[each.key]
+    router_code    = aws_ssm_parameter.router_code.name # #63
+    router_env     = aws_ssm_parameter.router_env.name
   })
   user_data_replace_on_change = true
 
