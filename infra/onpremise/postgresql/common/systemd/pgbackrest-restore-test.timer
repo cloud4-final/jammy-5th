@@ -1,0 +1,9 @@
+[Unit]
+Description=pgBackRest restore test (1st of month 04:00 KST)
+
+[Timer]
+OnCalendar=*-*-01 04:00:00 Asia/Seoul
+Persistent=true
+
+[Install]
+WantedBy=timers.target

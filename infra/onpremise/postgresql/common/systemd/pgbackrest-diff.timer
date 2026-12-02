@@ -1,0 +1,10 @@
+[Unit]
+Description=pgBackRest diff backup (Mon-Sat 03:00 KST)
+
+[Timer]
+OnCalendar=Mon..Sat *-*-* 03:00:00 Asia/Seoul
+Persistent=true
+Unit=pgbackrest-backup@diff.service
+
+[Install]
+WantedBy=timers.target
