@@ -1,0 +1,51 @@
+---
+- name: VM 추가 디스크용 LV 준비
+  hosts: all
+  become: true
+  gather_facts: false
+
+  # 값은 host_vars/<기기>.yml 의 vm_vg, vm_lvs.
+  # 있는 LV는 그대로 두고(줄이지 않음), 없는 LV만 만든다. VG(pvcreate·vgcreate)는 만들지 않는다.
+  # 1) 확인만: ansible-playbook -i inventory.ini prepare-lv.yml -K -l <기기> --check --diff
+  # 2) 만들기: 같은 명령에서 --check --diff 대신 -e confirm_lv_create=true
+
+  vars:
+    confirm_lv_create: false
+
+  tasks:
+    - name: 실행 여부 확인
+      ansible.builtin.assert:
+        that:
+          - (confirm_lv_create | bool) or ansible_check_mode
+          - ansible_play_hosts_all | length == 1
+        fail_msg: "LV 만들기가 잠겨 있습니다. --check로 먼저 보고, 한 기기씩 -e confirm_lv_create=true로 실행하세요."
+
+    - name: 대상 기기 이름 확인
+      check_mode: false
+      ansible.builtin.command:
+        argv: [hostname]
+      register: target_hostname
+      changed_when: false
+
+    - name: 지정한 기기인지 확인
+      ansible.builtin.assert:
+        that:
+          - target_hostname.stdout == expected_hostname
+        fail_msg: "대상 기기가 지정한 이름과 다릅니다."
+
+    - name: VG 확인 (없으면 멈춤)
+      check_mode: false
+      ansible.builtin.command:
+        argv: [vgs, --noheadings, -o, vg_name, "{{ vm_vg }}"]
+      changed_when: false
+
+    - name: LV 만들기 (있으면 그대로)
+      community.general.lvol:
+        vg: "{{ vm_vg }}"
+        lv: "{{ item.name }}"
+        size: "{{ item.size }}"
+        shrink: false
+        resizefs: false
+      loop: "{{ vm_lvs }}"
+      loop_control:
+        label: "{{ item.name }} {{ item.size }}"
