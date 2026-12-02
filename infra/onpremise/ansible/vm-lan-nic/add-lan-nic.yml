@@ -1,0 +1,192 @@
+---
+# 수신기 VM(app-a1·app-a2)에 LAN NIC(br-v10·br-v20)를 추가한다.
+# 1) KVM 호스트: NIC 붙이기 (재부팅 없음, 영구 반영)
+# 2) VM: cloud-init 네트워크 끄기, netplan(60-lan.yaml), LAN NIC 방화벽(jammy_lan 테이블)
+# 실행 예 (vm-lan-nic 폴더에서):
+#   ansible-playbook -i ../first-vm/inventory.ini -i app-a1, add-lan-nic.yml -e @vms/jammy-a1/app-a1.yml -e confirm_nic_add=true -K
+
+- name: KVM 호스트에서 LAN NIC 붙이기
+  hosts: "{{ kvm_host }}"
+  become: true
+  gather_facts: false
+  vars:
+    confirm_nic_add: false
+  tasks:
+    - name: 실행 잠금 확인
+      ansible.builtin.assert:
+        that: [confirm_nic_add | bool]
+        fail_msg: "NIC 추가가 잠겨 있습니다. -e confirm_nic_add=true 로 실행하세요."
+
+    - name: 호스트 이름 확인
+      ansible.builtin.command: hostname
+      register: host_name
+      changed_when: false
+
+    - name: 지정한 호스트인지 확인
+      ansible.builtin.assert:
+        that: [host_name.stdout == kvm_host]
+        fail_msg: "대상 호스트가 {{ kvm_host }} 가 아닙니다."
+
+    - name: 브리지 존재 확인
+      ansible.builtin.command:
+        argv: [ip, link, show, dev, "{{ item.bridge }}"]
+      loop: "{{ lan_nics }}"
+      changed_when: false
+
+    - name: 현재 VM NIC 목록
+      ansible.builtin.command:
+        argv: [virsh, -c, "qemu:///system", domiflist, "{{ vm_name }}"]
+      register: iflist
+      changed_when: false
+
+    - name: NIC 붙이기 (없을 때만, 즉시 + 영구)
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - -c
+          - qemu:///system
+          - attach-interface
+          - --domain
+          - "{{ vm_name }}"
+          - --type
+          - bridge
+          - --source
+          - "{{ item.bridge }}"
+          - --model
+          - virtio
+          - --mac
+          - "{{ item.mac }}"
+          - --config
+          - --live
+      loop: "{{ lan_nics }}"
+      when: item.mac | lower not in iflist.stdout | lower
+
+    - name: 붙인 뒤 NIC 목록
+      ansible.builtin.command:
+        argv: [virsh, -c, "qemu:///system", domiflist, "{{ vm_name }}"]
+      register: iflist_after
+      changed_when: false
+
+    - name: MAC 반영 확인
+      ansible.builtin.assert:
+        that: [item.mac | lower in iflist_after.stdout | lower]
+      loop: "{{ lan_nics }}"
+
+- name: VM 안 네트워크·방화벽 설정
+  hosts: "{{ vm_host }}"
+  become: true
+  gather_facts: false
+  tasks:
+    - name: VM 이름 확인
+      ansible.builtin.command: hostname
+      register: vm_hostname
+      changed_when: false
+
+    - name: 지정한 VM인지 확인
+      ansible.builtin.assert:
+        that: [vm_hostname.stdout == vm_name]
+        fail_msg: "대상 VM이 {{ vm_name }} 이 아닙니다."
+
+    - name: VM이 새 NIC를 보는지 확인
+      ansible.builtin.command:
+        argv: [ip, -o, link]
+      register: links
+      changed_when: false
+      until: lan_nics | map(attribute='mac') | map('lower') | difference(links.stdout | lower | regex_findall('link/ether ([0-9a-f:]{17})')) | length == 0
+      retries: 10
+      delay: 3
+
+    - name: cloud-init 네트워크 설정 끄기 (재부팅 때 덮어쓰기 방지)
+      ansible.builtin.copy:
+        dest: /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+        content: "network: {config: disabled}\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: networkd가 netplan 밖 규칙·경로를 지우지 않게 (지원 12/1)
+      ansible.builtin.copy:
+        dest: /etc/systemd/networkd.conf.d/10-jammy.conf
+        content: |
+          [Network]
+          ManageForeignRoutingPolicyRules=no
+          ManageForeignRoutes=no
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+
+    - name: LAN NIC netplan 파일
+      ansible.builtin.template:
+        src: templates/60-lan.yaml.j2
+        dest: /etc/netplan/60-lan.yaml
+        owner: root
+        group: root
+        mode: "0600"
+      register: netplan_file
+
+    - name: netplan 문법 확인
+      ansible.builtin.command: netplan generate
+      when: netplan_file.changed
+      changed_when: false
+
+    - name: netplan 적용
+      ansible.builtin.command: netplan apply
+      when: netplan_file.changed
+
+    - name: 방화벽 폴더
+      ansible.builtin.file:
+        path: /etc/jammy
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: LAN NIC 방화벽 규칙 (k3s 규칙과 분리된 jammy_lan 테이블)
+      ansible.builtin.template:
+        src: templates/lan-fw.nft.j2
+        dest: /etc/jammy/lan-fw.nft
+        owner: root
+        group: root
+        mode: "0644"
+        validate: nft -c -f %s
+      register: fw_file
+
+    - name: 방화벽 서비스 (nftables.service는 쓰지 않음, flush ruleset 방지)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/jammy-lan-fw.service
+        content: |
+          [Unit]
+          Description=jammy LAN NIC firewall (inet jammy_lan only)
+          After=network.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/sbin/nft -f /etc/jammy/lan-fw.nft
+          ExecReload=/usr/sbin/nft -f /etc/jammy/lan-fw.nft
+          ExecStop=/usr/sbin/nft delete table inet jammy_lan
+
+          [Install]
+          WantedBy=multi-user.target
+        owner: root
+        group: root
+        mode: "0644"
+      register: fw_unit
+
+    - name: 방화벽 서비스 켜기
+      ansible.builtin.systemd:
+        name: jammy-lan-fw
+        enabled: true
+        state: "{{ 'restarted' if (fw_file.changed or fw_unit.changed) else 'started' }}"
+        daemon_reload: "{{ fw_unit.changed }}"
+
+    - name: 결과 확인 (주소)
+      ansible.builtin.command:
+        argv: [ip, -br, addr]
+      register: addr_out
+      changed_when: false
+
+    - name: 결과 출력
+      ansible.builtin.debug:
+        var: addr_out.stdout_lines

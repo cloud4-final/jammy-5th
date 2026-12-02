@@ -1,0 +1,129 @@
+---
+# 호스트(jammy-main·a1·a2·b1·b2) netplan을 Ansible로 관리한다.
+# 값은 12/1 현재 호스트 파일을 그대로 옮긴 것 + 지원 요청(B 4900, B VM 대역 경로를 netplan으로,
+# A 3대 bond ARP 감시 대상에 다른 호스트 VLAN30 추가). 규칙 5000은 넣지 않음 (wg2 우회 스크립트 담당).
+# A 3대는 apply하지 않는다: 감시 대상은 sysfs로 바로 추가(끊김 없음), 파일은 재부팅 대비.
+# 50-temp.yaml(Wi-Fi 비상, 비밀번호 있음)은 관리하지 않는다. 손대지 않음.
+# 1) 차이만 보기 (바뀌는 것 없음):
+#   ansible-playbook -i 'jammy-b1,' apply-host-netplan.yml -e @hosts/jammy-b1.yml --check --diff -K
+# 2) 파일만 쓰기 (apply 안 함):
+#   ansible-playbook -i 'jammy-b1,' apply-host-netplan.yml -e @hosts/jammy-b1.yml --diff -K
+# 3) apply까지 (지원과 일정 맞춘 뒤, 호스트 하나씩):
+#   ansible-playbook -i 'jammy-b1,' apply-host-netplan.yml -e @hosts/jammy-b1.yml -e confirm_apply=true --diff -K
+
+- name: 호스트 netplan
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    confirm_apply: false
+    remove_dropins: []
+  tasks:
+    - name: 값 파일 확인
+      ansible.builtin.assert:
+        that:
+          - netplan_host is defined
+          - netplan_files is defined
+        fail_msg: "-e @hosts/<호스트>.yml 을 같이 주세요."
+
+    - name: 호스트 이름 확인
+      ansible.builtin.command: hostname
+      register: host_name
+      changed_when: false
+      check_mode: false
+
+    - name: 지정한 호스트인지 확인
+      ansible.builtin.assert:
+        that: [host_name.stdout == netplan_host]
+        fail_msg: "대상 호스트가 {{ netplan_host }} 가 아닙니다 (지금 {{ host_name.stdout }})."
+
+    - name: 적용 전 규칙·경로 기록
+      ansible.builtin.shell: "ip rule; echo; ip route | grep -E '^(default|10\\.)'"
+      register: before
+      changed_when: false
+      check_mode: false
+
+    - name: networkd가 netplan 밖 규칙·경로를 지우지 않게 (지원 12/1)
+      ansible.builtin.copy:
+        dest: /etc/systemd/networkd.conf.d/10-jammy.conf
+        content: |
+          [Network]
+          ManageForeignRoutingPolicyRules=no
+          ManageForeignRoutes=no
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+
+    - name: netplan 파일 쓰기 (바뀌면 원본 백업)
+      ansible.builtin.template:
+        src: templates/netplan.yaml.j2
+        dest: "/etc/netplan/{{ item.key }}"
+        owner: root
+        group: root
+        mode: "0600"
+        backup: true
+      loop: "{{ netplan_files | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      register: np_files
+
+    - name: netplan으로 옮긴 networkd drop-in 지우기 (백업 후)
+      ansible.builtin.shell: |
+        set -e
+        f="{{ item }}"
+        if [ -f "$f" ]; then cp -a "$f" "/root/$(basename "$f").bak.$(date +%Y%m%d%H%M%S)"; rm -f "$f"; echo removed; fi
+      loop: "{{ remove_dropins }}"
+      register: dropins
+      changed_when: "'removed' in dropins.stdout | default('')"
+      when: not ansible_check_mode
+
+    - name: netplan 문법 확인
+      ansible.builtin.command: netplan generate
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: bond ARP 감시 대상 (파일 값)
+      ansible.builtin.set_fact:
+        bond_targets: "{{ (netplan_files | dict2items | map(attribute='value') | map(attribute='network') | selectattr('bonds', 'defined') | map(attribute='bonds') | first | default({})).get('bond0', {}).get('parameters', {}).get('arp-ip-targets', []) }}"
+
+    - name: 지금 bond0 ARP 감시 대상
+      ansible.builtin.command: cat /sys/class/net/bond0/bonding/arp_ip_target
+      register: bond_now
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: bond_targets | length > 0
+
+    # bond 설정은 netplan apply로 바꾸면 bond를 지웠다 다시 만들 수 있어(전체 끊김).
+    # 그래서 감시 대상만 sysfs로 바로 추가한다. 끊김 없음. 파일에도 있으니 재부팅 후에도 유지.
+    - name: bond0 ARP 감시 대상 바로 추가 (끊김 없음)
+      ansible.builtin.shell: "echo +{{ item }} > /sys/class/net/bond0/bonding/arp_ip_target"
+      loop: "{{ bond_targets }}"
+      when:
+        - bond_targets | length > 0
+        - item not in (bond_now.stdout | default('')).split()
+        - not ansible_check_mode
+
+    - name: apply 잠금 안내
+      ansible.builtin.debug:
+        msg: "파일만 썼습니다. apply는 -e confirm_apply=true 로 (지원과 일정 맞춘 뒤)."
+      when: (np_files.changed or dropins.changed | default(false)) and not (confirm_apply | bool)
+
+    - name: netplan apply
+      ansible.builtin.command: netplan apply
+      when:
+        - confirm_apply | bool
+        - not ansible_check_mode
+
+    - name: 적용 후 규칙·경로
+      ansible.builtin.shell: "ip rule; echo; ip route | grep -E '^(default|10\\.)'"
+      register: after
+      changed_when: false
+      when: confirm_apply | bool and not ansible_check_mode
+
+    - name: 전후 비교 출력
+      ansible.builtin.debug:
+        msg:
+          before: "{{ before.stdout_lines }}"
+          after: "{{ after.stdout_lines | default(['(apply 안 함)']) }}"

@@ -1,0 +1,71 @@
+# jammy-a2 (12/1 현재 파일 그대로 + 지원 12/1 요청: bond ARP 감시 대상에 다른 호스트 VLAN30 추가)
+netplan_host: jammy-a2
+netplan_files:
+  60-vm-bridges.yaml:
+    network:
+      version: 2
+      bridges:
+        br-svc: {interfaces: [], addresses: [10.11.30.254/24], optional: true}
+        br-data: {interfaces: [], addresses: [10.11.31.254/24], optional: true}
+  65-jammy-lan.yaml:
+    network:
+      version: 2
+      renderer: networkd
+      ethernets:
+        enp2s0:
+          dhcp4: false
+          tcp-segmentation-offload: false
+          generic-segmentation-offload: false
+          generic-receive-offload: false
+        enx00e04c1379c8:
+          dhcp4: false
+      bonds:
+        bond0:
+          interfaces: [enp2s0, enx00e04c1379c8]
+          dhcp4: false
+          parameters:
+            mode: active-backup
+            primary: enp2s0
+            primary-reselect-policy: failure
+            gratuitous-arp: 5
+            arp-interval: 1000
+            arp-ip-targets: [192.168.10.1, 192.168.20.1, 172.16.1.11, 172.16.1.12]   # 지원 12/1: 공유기 2개 + 다른 호스트 VLAN30
+            arp-validate: all
+            arp-all-targets: any
+      vlans:
+        bond0.10: {id: 10, link: bond0, dhcp4: false}
+        bond0.20: {id: 20, link: bond0, dhcp4: false}
+        bond0.30:
+          id: 30
+          link: bond0
+          addresses: [172.16.1.13/24]
+          routes:
+            - {to: 10.11.10.0/24, via: 172.16.1.11}
+            - {to: 10.11.11.0/24, via: 172.16.1.11}
+            - {to: 10.11.20.0/24, via: 172.16.1.12}
+            - {to: 10.11.21.0/24, via: 172.16.1.12}
+          routing-policy:
+            - {to: 10.11.0.0/16, table: 254, priority: 4900}
+      bridges:
+        br-v10:
+          interfaces: [bond0.10]
+          parameters: {stp: false, forward-delay: 0}
+          addresses: [192.168.10.13/24]
+          routes:
+            - {to: default, via: 192.168.10.1, metric: 100}
+            - {to: 192.168.10.0/24, scope: link, table: 10}
+            - {to: default, via: 192.168.10.1, table: 10}
+          routing-policy:
+            - {from: 192.168.10.0/24, table: 10, priority: 5010}
+          nameservers:
+            addresses: [192.168.10.1, 192.168.20.1]
+        br-v20:
+          interfaces: [bond0.20]
+          parameters: {stp: false, forward-delay: 0}
+          addresses: [192.168.20.13/24]
+          routes:
+            - {to: default, via: 192.168.20.1, metric: 200}
+            - {to: 192.168.20.0/24, scope: link, table: 20}
+            - {to: default, via: 192.168.20.1, table: 20}
+          routing-policy:
+            - {from: 192.168.20.0/24, table: 20, priority: 5020}

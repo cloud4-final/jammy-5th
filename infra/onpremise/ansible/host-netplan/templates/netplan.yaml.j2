@@ -1,0 +1,3 @@
+# Ansible 관리 파일 (host-netplan). 직접 수정하지 마세요.
+# 원본 값: hosts/{{ inventory_hostname }}.yml
+{{ item.value | to_nice_yaml(indent=2, sort_keys=False) }}

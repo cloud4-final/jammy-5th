@@ -1,0 +1,22 @@
+# Ansible 관리 파일 (vm-lan-nic). LAN NIC만 막고 k3s 규칙은 건드리지 않는다.
+# 허용: UDP {{ lan_allow_udp | join(', ') }} (WireGuard 입구), ICMP. 그 외(SSH·NodePort 등) 차단.
+table inet jammy_lan
+delete table inet jammy_lan
+table inet jammy_lan {
+  set lan_if {
+    type ifname
+    elements = { {% for n in lan_nics %}"{{ n.name }}"{{ ", " if not loop.last else "" }}{% endfor %} }
+  }
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname @lan_if ct state established,related accept
+    iifname @lan_if udp dport { {{ lan_allow_udp | join(', ') }} } accept
+    iifname @lan_if meta l4proto icmp accept
+    iifname @lan_if counter drop
+  }
+  # NodePort는 input이 아니라 forward로 지나가므로 여기서도 막는다.
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname @lan_if counter drop
+  }
+}

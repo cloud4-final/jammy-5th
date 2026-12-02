@@ -1,0 +1,26 @@
+# jammy-b2 (12/1 현재 파일 + 지원 요청: 4900 추가, VM 대역 경로를 drop-in에서 netplan으로)
+# 50-temp.yaml(Wi-Fi 비상)은 관리하지 않음
+netplan_host: jammy-b2
+remove_dropins:
+  - /etc/systemd/network/10-netplan-enp2s0.network.d/b-vm-route.conf
+netplan_files:
+  60-jammy-lan-b2.yaml:
+    network:
+      version: 2
+      ethernets:
+        enp2s0:
+          dhcp4: false
+          addresses: [192.168.30.12/24]
+          routes:
+            - {to: default, via: 192.168.30.1, metric: 100}
+            - {to: 10.21.10.0/23, via: 192.168.30.11}
+          routing-policy:
+            - {to: 10.21.0.0/16, table: 254, priority: 4900}
+          nameservers:
+            addresses: [164.124.101.2, 8.8.8.8]
+  62-vm-bridges.yaml:
+    network:
+      version: 2
+      bridges:
+        br-svc: {interfaces: [], addresses: [10.21.20.254/24], optional: true}
+        br-data: {interfaces: [], addresses: [10.21.22.254/24], optional: true}
