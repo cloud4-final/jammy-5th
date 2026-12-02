@@ -39,6 +39,7 @@ jobs:
       - name: plan
         env:
           TF_VAR_site_public_cidrs: ${{ secrets.SITE_PUBLIC_CIDRS }}   # 예: ["x.x.x.x/32"]
+          TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
         run: |
           terraform plan -input=false -no-color -out=tfplan
           {

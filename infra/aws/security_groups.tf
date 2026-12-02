@@ -76,3 +76,9 @@ resource "aws_security_group" "hub" {
 
   tags = { Name = "jammy-hub-sg", Component = "hub" }
 }
+
+variable "alert_email" {
+  description = "경보 SNS 이메일 구독 주소 (tfvars·CI 시크릿 ALERT_EMAIL)"
+  type        = string
+  sensitive   = true
+}
