@@ -1,0 +1,14 @@
+# 수신기 VM LAN NIC 값 (vm-lan-nic). 지원 12/1 정정본 기준.
+kvm_host: jammy-a2
+vm_host: app-a2
+vm_name: app-a2
+lan_allow_udp: [51820, 51821]
+lan_nics:
+  - name: eth-v10
+    bridge: br-v10
+    mac: "52:54:00:a8:0a:17"
+    addresses: [192.168.10.23/24]
+  - name: eth-v20
+    bridge: br-v20
+    mac: "52:54:00:a8:14:17"
+    addresses: [192.168.20.23/24, 192.168.20.10/24]   # .10 = VIP2

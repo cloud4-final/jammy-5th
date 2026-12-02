@@ -1,0 +1,19 @@
+# Ansible 관리 파일 (vm-lan-nic). 직접 수정하지 마세요.
+# 새 NIC는 주소만. 기본 경로·DB·k3s는 기존 br-svc(50-cloud-init.yaml) 유지.
+network:
+  version: 2
+  ethernets:
+{% for n in lan_nics %}
+    {{ n.name }}:
+      match:
+        macaddress: "{{ n.mac | lower }}"
+      set-name: {{ n.name }}
+      dhcp4: false
+      dhcp6: false
+      accept-ra: false
+      link-local: []
+      addresses:
+{% for a in n.addresses %}
+        - {{ a }}
+{% endfor %}
+{% endfor %}
