@@ -1,0 +1,10 @@
+[Unit]
+Description=pgBackRest full backup (Sun 03:00 KST)
+
+[Timer]
+OnCalendar=Sun *-*-* 03:00:00 Asia/Seoul
+Persistent=true
+Unit=pgbackrest-backup@full.service
+
+[Install]
+WantedBy=timers.target

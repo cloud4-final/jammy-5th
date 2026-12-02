@@ -1,0 +1,7 @@
+[Unit]
+Description=pgBackRest monthly restore test (separate dir, port 5433)
+After=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pgbr-restore-test.sh

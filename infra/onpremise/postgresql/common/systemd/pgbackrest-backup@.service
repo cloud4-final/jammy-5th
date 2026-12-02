@@ -1,0 +1,9 @@
+[Unit]
+Description=pgBackRest %i backup (stanza jammy)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=postgres
+ExecStart=/usr/bin/pgbackrest --stanza=jammy --type=%i backup
