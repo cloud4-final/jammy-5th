@@ -2,7 +2,7 @@
 # 호스트(jammy-main·a1·a2·b1·b2) netplan을 Ansible로 관리한다.
 # 값은 12/1 현재 호스트 파일을 그대로 옮긴 것 + 지원 요청(B 4900, B VM 대역 경로를 netplan으로,
 # A 3대 bond ARP 감시 대상에 다른 호스트 VLAN30 추가). 규칙 5000은 넣지 않음 (wg2 우회 스크립트 담당).
-# A 3대는 apply하지 않는다: 감시 대상은 sysfs로 바로 추가(끊김 없음), 파일은 재부팅 대비.
+# A 3대는 apply 금지(confirm_apply=true면 파일 쓰기 전에 멈춤): 감시 대상은 sysfs로 바로 추가(끊김 없음), 파일은 재부팅 대비.
 # 50-temp.yaml(Wi-Fi 비상, 비밀번호 있음)은 관리하지 않는다. 손대지 않음.
 # 1) 차이만 보기 (바뀌는 것 없음):
 #   ansible-playbook -i 'jammy-b1,' apply-host-netplan.yml -e @hosts/jammy-b1.yml --check --diff -K
@@ -36,6 +36,14 @@
       ansible.builtin.assert:
         that: [host_name.stdout == netplan_host]
         fail_msg: "대상 호스트가 {{ netplan_host }} 가 아닙니다 (지금 {{ host_name.stdout }})."
+
+    # A 3대(bond0)는 netplan apply 금지: bond를 지웠다 다시 만들어 전체가 끊길 수 있다 (지원 12/2 리뷰).
+    # 실제 호스트 이름으로 막아서 -e 값으로 풀 수 없다. 파일 쓰기 전에 멈춘다.
+    - name: A 호스트 apply 금지
+      ansible.builtin.assert:
+        that:
+          - not ((confirm_apply | bool) and (host_name.stdout in ['jammy-main', 'jammy-a1', 'jammy-a2']))
+        fail_msg: "{{ host_name.stdout }} 는 netplan apply 금지입니다 (bond 재생성 위험). confirm_apply 없이 실행하세요."
 
     - name: 적용 전 규칙·경로 기록
       ansible.builtin.shell: "ip rule; echo; ip route | grep -E '^(default|10\\.)'"
