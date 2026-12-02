@@ -1,0 +1,22 @@
+# A1(jammy-a1) 공통 값. VM별 값은 vms/jammy-a1/*.yml
+expected_hostname: jammy-a1
+
+# /var/lib/libvirt 가 붙은 파티션
+vm_storage_device: /dev/nvme0n1p5
+
+base_image: /var/lib/libvirt/images/noble-server-cloudimg-amd64.img
+# 기기에서 `sudo sha256sum` 으로 확인한 값 (12/2, 기기 5대 같음)
+base_image_sha256: "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+
+vm_disk_dir: /var/lib/libvirt/images
+vm_seed_dir: /var/lib/libvirt/cloud-init
+
+vm_user: jammy
+vm_dns: 8.8.8.8
+
+# VM 추가 디스크용 LV (prepare-lv.yml). VG는 README 절차로 먼저 만든다.
+vm_vg: vg-fast
+vm_lvs:
+  - { name: buffer, size: 2g }
+  - { name: js, size: 20g }
+  - { name: pg-data, size: 50g }

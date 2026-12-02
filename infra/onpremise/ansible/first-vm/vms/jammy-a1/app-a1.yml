@@ -1,0 +1,17 @@
+vm_name: app-a1
+vm_vcpus: 4
+vm_memory_mib: 6144
+vm_disk_gib: 20
+
+# 이름만 바꾼 기존 VM: 디스크·seed 파일은 옛 이름(app-rx1)
+vm_file_name: app-rx1
+
+vm_bridge: br-svc
+vm_ip_cidr: 10.11.20.2/24
+vm_gateway: 10.11.20.254
+vm_mac: "52:54:00:0b:14:02"
+
+vm_extra_disks:
+  - /dev/vg-fast/buffer
+
+# LAN NIC(br-v10·br-v20)는 vm-lan-nic 플레이북이 따로 붙인다.

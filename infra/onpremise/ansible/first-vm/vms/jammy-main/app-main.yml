@@ -1,0 +1,12 @@
+vm_name: app-main
+vm_vcpus: 4
+vm_memory_mib: 12288
+vm_disk_gib: 20
+
+# 이름만 바꾼 기존 VM: 디스크·seed 파일은 옛 이름(ops1)
+vm_file_name: ops1
+
+vm_bridge: br-svc
+vm_ip_cidr: 10.11.10.3/24
+vm_gateway: 10.11.10.254
+vm_mac: "52:54:00:0b:0a:03"

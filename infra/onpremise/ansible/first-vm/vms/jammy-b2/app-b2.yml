@@ -1,0 +1,9 @@
+vm_name: app-b2
+vm_vcpus: 4
+vm_memory_mib: 8192
+vm_disk_gib: 20
+
+vm_bridge: br-svc
+vm_ip_cidr: 10.21.20.2/24
+vm_gateway: 10.21.20.254
+vm_mac: "52:54:00:15:14:02"

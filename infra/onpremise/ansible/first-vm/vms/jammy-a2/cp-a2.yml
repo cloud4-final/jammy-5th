@@ -1,0 +1,12 @@
+vm_name: cp-a2
+vm_vcpus: 2
+vm_memory_mib: 4096
+vm_disk_gib: 30
+
+# 이름만 바꾼 기존 VM: 디스크·seed 파일은 옛 이름(cp3)
+vm_file_name: cp3
+
+vm_bridge: br-svc
+vm_ip_cidr: 10.11.30.1/24
+vm_gateway: 10.11.30.254
+vm_mac: "52:54:00:0b:1e:01"

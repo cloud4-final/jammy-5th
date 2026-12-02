@@ -1,0 +1,12 @@
+vm_name: db-b1
+vm_vcpus: 2
+vm_memory_mib: 6144
+vm_disk_gib: 20
+
+vm_bridge: br-data
+vm_ip_cidr: 10.21.11.1/24
+vm_gateway: 10.21.11.254
+vm_mac: "52:54:00:15:0b:01"
+
+vm_extra_disks:
+  - /dev/vg-fast/pg-data
