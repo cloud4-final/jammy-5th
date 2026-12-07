@@ -3,12 +3,12 @@
 # 지시 API 받는 곳: 준혁님 답 오기 전에는 빈 값 → 라우터를 띄우지 않음
 variable "instruction_api_url" {
   type    = string
-  default = ""
+  default = "http://10.11.10.2:30080/v1/instructions"
 }
 
 variable "epoch_header" {
   type    = string
-  default = "X-Lease-Epoch"
+  default = "X-Jammy-Lease-Epoch"
 }
 
 resource "aws_ssm_parameter" "router_code" {
