@@ -13,6 +13,8 @@ EPOCH_HDR = E.get("EPOCH_HEADER", "X-Lease-Epoch")
 QUEUE = E["QUEUE_URL"]
 TIMEOUT = float(E.get("FORWARD_TIMEOUT", "3"))
 VALID_SEC = 900
+PATH = "/v1/instructions"  # A 서명 재료에 path가 들어가므로 A와 같은 경로 (#89)
+SIG_HDRS = ("X-Jammy-Key-Id", "X-Jammy-Timestamp", "X-Jammy-Signature")  # 그대로 전달 (#89)
 
 ddb = boto3.client("dynamodb", region_name=REGION)
 sqs = boto3.client("sqs", region_name=REGION)
@@ -23,20 +25,22 @@ def read_lease():
     return (item.get("holder", {}).get("S"), int(item.get("epoch", {}).get("N", 0)),
             int(item.get("expires_at", {}).get("N", 0)))
 
-def forward(body, epoch):
+def forward(body, epoch, sig):
+    # body는 받은 bytes 그대로(서명 유지), 서명 헤더 3개도 값 그대로
     req = urllib.request.Request(TARGET, data=body, method="POST", headers={
-        "Content-Type": "application/json", EPOCH_HDR: str(epoch)})
+        "Content-Type": "application/json", EPOCH_HDR: str(epoch), **sig})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return r.status, r.read()
+            return r.status, r.read(), r.headers.get("Content-Type")
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return e.code, e.read(), e.headers.get("Content-Type")
 
-def enqueue(body, cid, received):
+def enqueue(body, cid, received, sig):
+    attrs = {"valid_until": {"DataType": "Number", "StringValue": str(received + VALID_SEC)}}
+    attrs.update({h: {"DataType": "String", "StringValue": v} for h, v in sig.items()})  # 서명 보관 (#89)
     sqs.send_message(QueueUrl=QUEUE, MessageBody=body.decode(),
                      MessageGroupId="commands", MessageDeduplicationId=cid,
-                     MessageAttributes={"valid_until": {
-                         "DataType": "Number", "StringValue": str(received + VALID_SEC)}})
+                     MessageAttributes=attrs)
 
 class H(BaseHTTPRequestHandler):
     def reply(self, code, obj):
@@ -47,12 +51,27 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def reply_raw(self, code, data, ctype):
+        # A 응답을 코드·body·Content-Type 그대로 돌려줌 (#89)
+        self.send_response(code)
+        if ctype:
+            self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
         self.reply(200, {"status": "ok"}) if self.path == "/healthz" else self.reply(404, {})
 
     def do_POST(self):
-        if self.path != "/commands":
+        if self.path != PATH:
             return self.reply(404, {})
+        # 서명 헤더 확인을 command_id 검사보다 먼저: 없으면 전달·보관 안 함 (#89)
+        sig = {h: self.headers.get(h) for h in SIG_HDRS}
+        missing = [h for h, v in sig.items() if not v]
+        if missing:
+            self.log_message("unsigned (missing %s)", ",".join(missing))
+            return self.reply(401, {"error": "missing signature headers", "missing": missing})
         received = int(time.time())
         n = int(self.headers.get("Content-Length", 0))
         if not 0 < n <= 65536:
@@ -76,19 +95,19 @@ class H(BaseHTTPRequestHandler):
 
         if reason is None:
             try:
-                code, resp = forward(body, epoch)
+                code, resp, ctype = forward(body, epoch, sig)
                 if 200 <= code < 300:
                     self.log_message("forwarded %s epoch=%s", cid, epoch)
                     return self.reply(200, {"result": "forwarded", "command_id": cid})
-                if 400 <= code < 500:  # 거절된 명령은 보관 안 함
+                if 400 <= code < 500:  # 거절(401 포함)은 보관 안 함, A 응답 그대로 (#89)
                     self.log_message("rejected %s code=%s", cid, code)
-                    return self.reply(code, {"result": "rejected", "command_id": cid})
+                    return self.reply_raw(code, resp, ctype)
                 reason = f"forward {code}"
             except Exception as e:
                 reason = f"forward failed: {type(e).__name__}"
 
         try:
-            enqueue(body, cid, received)
+            enqueue(body, cid, received, sig)
         except Exception as e:
             self.log_message("enqueue failed %s %s", cid, e)
             return self.reply(503, {"result": "error", "command_id": cid})
