@@ -17,6 +17,7 @@ table inet jammy_lan {
   # NodePort는 input이 아니라 forward로 지나가므로 여기서도 막는다.
   chain forward {
     type filter hook forward priority -10; policy accept;
+    ct state established,related accept
     iifname @lan_if counter drop
   }
 }
