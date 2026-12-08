@@ -49,12 +49,13 @@ def to_unix(v):
     return None
 
 def valid_until(msg, received):
-    # min(body valid_until, 받은 시각+900초) (#89)
-    cap, v = received + VALID_SEC, to_unix(msg.get("valid_until"))
-    return cap if v is None else min(v, cap)
+    # min(body valid_until, 받은 시각+900초), 값은 있는데 형식 오류면 bad=True (#89)
+    raw = msg.get("valid_until")
+    cap, v = received + VALID_SEC, to_unix(raw)
+    return (cap, raw is not None) if v is None else (min(v, cap), False)
 
-def enqueue(body, msg, cid, received, sig):
-    attrs = {"valid_until": {"DataType": "Number", "StringValue": str(valid_until(msg, received))}}
+def enqueue(body, vu, cid, sig):
+    attrs = {"valid_until": {"DataType": "Number", "StringValue": str(vu)}}
     attrs.update({h: {"DataType": "String", "StringValue": v} for h, v in sig.items()})  # 서명 보관 (#89)
     sqs.send_message(QueueUrl=QUEUE, MessageBody=body.decode(),
                      MessageGroupId="commands", MessageDeduplicationId=cid,
@@ -126,8 +127,14 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 reason = f"forward failed: {type(e).__name__}"
 
+        vu, bad = valid_until(msg, received)
+        if bad:
+            self.log_message("valid_until format %s %r -> +%ss", cid, msg.get("valid_until"), VALID_SEC)
+        if vu <= received:  # 이미 만료된 지시는 보관 안 함 (#89)
+            self.log_message("expired %s valid_until=%s received=%s", cid, vu, received)
+            return self.reply(422, {"error": "expired", "instruction_id": cid})
         try:
-            enqueue(body, msg, cid, received, sig)
+            enqueue(body, vu, cid, sig)
         except Exception as e:
             self.log_message("enqueue failed %s %s", cid, e)
             return self.reply(503, {"result": "error", "command_id": cid})
