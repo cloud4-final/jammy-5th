@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # 명령 라우터 (#63)
 import json, os, time, urllib.request, urllib.error
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import boto3
 
@@ -35,8 +36,25 @@ def forward(body, epoch, sig):
     except urllib.error.HTTPError as e:
         return e.code, e.read(), e.headers.get("Content-Type")
 
-def enqueue(body, cid, received, sig):
-    attrs = {"valid_until": {"DataType": "Number", "StringValue": str(received + VALID_SEC)}}
+def to_unix(v):
+    # Unix 초(숫자) 또는 시간대 있는 ISO 8601 → 정수 초, 아니면 None (#89)
+    try:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return int(v)
+        if isinstance(v, str):
+            dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+            return int(dt.timestamp()) if dt.tzinfo else None
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+def valid_until(msg, received):
+    # min(body valid_until, 받은 시각+900초) (#89)
+    cap, v = received + VALID_SEC, to_unix(msg.get("valid_until"))
+    return cap if v is None else min(v, cap)
+
+def enqueue(body, msg, cid, received, sig):
+    attrs = {"valid_until": {"DataType": "Number", "StringValue": str(valid_until(msg, received))}}
     attrs.update({h: {"DataType": "String", "StringValue": v} for h, v in sig.items()})  # 서명 보관 (#89)
     sqs.send_message(QueueUrl=QUEUE, MessageBody=body.decode(),
                      MessageGroupId="commands", MessageDeduplicationId=cid,
@@ -66,7 +84,7 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != PATH:
             return self.reply(404, {})
-        # 서명 헤더 확인을 command_id 검사보다 먼저: 없으면 전달·보관 안 함 (#89)
+        # 서명 헤더 확인을 ID 검사보다 먼저: 없으면 전달·보관 안 함 (#89)
         sig = {h: self.headers.get(h) for h in SIG_HDRS}
         missing = [h for h, v in sig.items() if not v]
         if missing:
@@ -78,10 +96,12 @@ class H(BaseHTTPRequestHandler):
             return self.reply(400, {"error": "body size"})
         body = self.rfile.read(n)
         try:
-            cid = json.loads(body)["command_id"]
+            msg = json.loads(body)
+            cid = msg.get("instruction_id")  # 있으면 이것만 검사, 없을 때만 command_id (#89)
+            cid = msg.get("command_id") if cid is None else cid
             assert isinstance(cid, str) and 0 < len(cid) <= 128
         except Exception:
-            return self.reply(400, {"error": "command_id"})
+            return self.reply(400, {"error": "instruction_id"})
 
         reason = None
         try:
@@ -107,7 +127,7 @@ class H(BaseHTTPRequestHandler):
                 reason = f"forward failed: {type(e).__name__}"
 
         try:
-            enqueue(body, cid, received, sig)
+            enqueue(body, msg, cid, received, sig)
         except Exception as e:
             self.log_message("enqueue failed %s %s", cid, e)
             return self.reply(503, {"result": "error", "command_id": cid})
