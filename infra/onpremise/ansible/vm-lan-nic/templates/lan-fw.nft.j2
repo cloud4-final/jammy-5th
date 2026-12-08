@@ -1,4 +1,3 @@
-
 # Ansible 관리 파일 (vm-lan-nic). LAN NIC만 막고 k3s 규칙은 건드리지 않는다.
 # 허용: UDP {{ lan_allow_udp | join(', ') }} (WireGuard 입구), ICMP. 그 외(SSH·NodePort 등) 차단.
 table inet jammy_lan
