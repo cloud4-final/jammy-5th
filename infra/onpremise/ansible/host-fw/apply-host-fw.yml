@@ -1,0 +1,95 @@
+---
+# 호스트 방화벽 (KVM 호스트 5대): k3s·libvirt·Tailscale 규칙과 분리된 jammy 전용 nft 테이블만 관리한다.
+#  - jammy_host_nat : VM·Pod → obs(100.81.193.75) 지표 전송 MASQUERADE (손지원 12/8 요청)
+#  - jammy_host_mss : 터널(wg2·wg-aws·wg-d1) TCP MSS 1240 고정 (기존 수동 jammy_mss·jammy_mss_d1 대체)
+# nftables.service는 쓰지 않음 (flush ruleset이 k3s·libvirt 규칙을 지움). jammy-host-fw.service로 이 테이블만 올림.
+# 실행 예 (host-fw 폴더에서):
+#   ansible-playbook -i ../first-vm/inventory.ini apply-host-fw.yml -K -l jammy-a1 --check --diff
+#   ansible-playbook -i ../first-vm/inventory.ini apply-host-fw.yml -K -l jammy-a1 -e confirm_host_fw=true
+
+- name: 호스트 방화벽 (jammy 전용 nft 테이블)
+  hosts: onprem
+  become: true
+  gather_facts: false
+  vars:
+    confirm_host_fw: false
+    obs_target_ip: 100.81.193.75
+    obs_ports: [8428, 9428]
+    host_fw_src_cidr: "{{ '10.11.0.0/16' if inventory_hostname in groups['onprem_a'] else '10.21.0.0/16' }}"
+    host_fw_mss_ifaces: "{{ ['wg2', 'wg-aws', 'wg-d1'] if inventory_hostname == 'jammy-main' else ['wg2', 'wg-aws'] }}"
+    host_fw_mss: 1240
+  tasks:
+    - name: 실행 잠금 확인 (--check 는 잠금 없이 미리보기 가능)
+      ansible.builtin.assert:
+        that: [confirm_host_fw | bool or ansible_check_mode]
+        fail_msg: "-e confirm_host_fw=true 로 실행하세요."
+
+    - name: 호스트 이름 확인
+      ansible.builtin.command: hostname
+      register: host_name
+      changed_when: false
+      check_mode: false
+
+    - name: 지정한 호스트인지 확인
+      ansible.builtin.assert:
+        that: [host_name.stdout == inventory_hostname]
+        fail_msg: "접속한 기기가 {{ inventory_hostname }} 가 아닙니다."
+
+    - name: 설정 폴더
+      ansible.builtin.file:
+        path: /etc/jammy
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: 규칙 파일
+      ansible.builtin.template:
+        src: templates/host-fw.nft.j2
+        dest: /etc/jammy/host-fw.nft
+        owner: root
+        group: root
+        mode: "0644"
+        validate: nft -c -f %s
+      register: fw_file
+
+    - name: 서비스 파일
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/jammy-host-fw.service
+        content: |
+          [Unit]
+          Description=jammy host firewall (ip jammy_host_nat, inet jammy_host_mss only)
+          After=network.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/sbin/nft -f /etc/jammy/host-fw.nft
+          ExecReload=/usr/sbin/nft -f /etc/jammy/host-fw.nft
+          ExecStop=/usr/sbin/nft delete table ip jammy_host_nat
+          ExecStop=/usr/sbin/nft delete table inet jammy_host_mss
+
+          [Install]
+          WantedBy=multi-user.target
+        owner: root
+        group: root
+        mode: "0644"
+      register: fw_unit
+
+    - name: 서비스 켜기
+      ansible.builtin.systemd:
+        name: jammy-host-fw
+        enabled: true
+        state: "{{ 'restarted' if (fw_file.changed or fw_unit.changed) else 'started' }}"
+        daemon_reload: "{{ fw_unit.changed }}"
+
+    - name: 결과 확인
+      ansible.builtin.command:
+        argv: [nft, list, tables]
+      register: tables_out
+      changed_when: false
+      check_mode: false
+
+    - name: 결과 출력
+      ansible.builtin.debug:
+        var: tables_out.stdout_lines

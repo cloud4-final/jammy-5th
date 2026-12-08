@@ -1,0 +1,21 @@
+# Ansible 관리 파일 (host-fw/apply-host-fw.yml). 손으로 고치지 않기.
+# 다시 읽어도 규칙이 겹치지 않게: 테이블을 만들고 → 지우고 → 새로 만든다.
+
+table ip jammy_host_nat
+delete table ip jammy_host_nat
+table ip jammy_host_nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        ip saddr {{ host_fw_src_cidr }} ip daddr {{ obs_target_ip }} oifname "tailscale0" tcp dport { {{ obs_ports | join(', ') }} } masquerade
+    }
+}
+
+table inet jammy_host_mss
+delete table inet jammy_host_mss
+table inet jammy_host_mss {
+    chain clamp {
+        type filter hook forward priority mangle; policy accept;
+        oifname { {{ host_fw_mss_ifaces | map('to_json') | join(', ') }} } tcp flags syn tcp option maxseg size set {{ host_fw_mss }}
+        iifname { {{ host_fw_mss_ifaces | map('to_json') | join(', ') }} } tcp flags syn tcp option maxseg size set {{ host_fw_mss }}
+    }
+}
