@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # 명령 라우터 (#63)
-import json, os, time, urllib.request, urllib.error
+import json, os, re, time, urllib.request, urllib.error
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import boto3
@@ -36,23 +36,25 @@ def forward(body, epoch, sig):
     except urllib.error.HTTPError as e:
         return e.code, e.read(), e.headers.get("Content-Type")
 
+RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
+
 def to_unix(v):
-    # Unix 초(숫자) 또는 시간대 있는 ISO 8601 → 정수 초, 아니면 None (#89)
+    # RFC3339(시간대 필수)만 → 정수 초, 아니면 None (#98)
+    if not isinstance(v, str) or not RFC3339.match(v):
+        return None
+    s = v.replace("Z", "+00:00")
+    if "." in s:  # 소수 초를 6자리로 맞춤 (python 버전별 fromisoformat 차이)
+        head, rest = s.split(".", 1)
+        s = f"{head}.{(rest[:-6] + '000000')[:6]}{rest[-6:]}"
     try:
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            return int(v)
-        if isinstance(v, str):
-            dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
-            return int(dt.timestamp()) if dt.tzinfo else None
-    except (ValueError, OverflowError):
-        pass
-    return None
+        return int(datetime.fromisoformat(s).timestamp())
+    except (ValueError, OverflowError):  # 13월 같은 값
+        return None
 
 def valid_until(msg, received):
-    # min(body valid_until, 받은 시각+900초), 값은 있는데 형식 오류면 bad=True (#89)
-    raw = msg.get("valid_until")
-    cap, v = received + VALID_SEC, to_unix(raw)
-    return (cap, raw is not None) if v is None else (min(v, cap), False)
+    # min(body valid_until, 받은 시각+900초), RFC3339가 아니거나 없으면 None (#98)
+    v = to_unix(msg.get("valid_until"))
+    return None if v is None else min(v, received + VALID_SEC)
 
 def enqueue(body, vu, cid, sig):
     attrs = {"valid_until": {"DataType": "Number", "StringValue": str(vu)}}
@@ -127,9 +129,10 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 reason = f"forward failed: {type(e).__name__}"
 
-        vu, bad = valid_until(msg, received)
-        if bad:
-            self.log_message("valid_until format %s %r -> +%ss", cid, msg.get("valid_until"), VALID_SEC)
+        vu = valid_until(msg, received)
+        if vu is None:  # 보관하면 dispatcher가 DLQ로 보냄 (#98)
+            self.log_message("bad valid_until %s %r", cid, msg.get("valid_until"))
+            return self.reply(422, {"error": "valid_until", "instruction_id": cid})
         if vu <= received:  # 이미 만료된 지시는 보관 안 함 (#89)
             self.log_message("expired %s valid_until=%s received=%s", cid, vu, received)
             return self.reply(422, {"error": "expired", "instruction_id": cid})
