@@ -25,9 +25,12 @@ resource "aws_iam_role_policy" "pgbackrest_cipher" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Effect   = "Allow"
-      Action   = ["ssm:PutParameter", "ssm:GetParameter"]
-      Resource = "arn:aws:ssm:ap-northeast-2:${data.aws_caller_identity.cipher.account_id}:parameter${local.cipher_param_prefix}/cipher-pass"
+      Effect = "Allow"
+      Action = ["ssm:PutParameter", "ssm:GetParameter"]
+      Resource = [
+        "arn:aws:ssm:ap-northeast-2:${data.aws_caller_identity.cipher.account_id}:parameter${local.cipher_param_prefix}/cipher-pass",
+        "arn:aws:ssm:ap-northeast-2:${data.aws_caller_identity.cipher.account_id}:parameter${local.cipher_param_prefix}/b1-cipher-pass", # B1 백업 암호 (#104)
+      ]
     }]
   })
 }
