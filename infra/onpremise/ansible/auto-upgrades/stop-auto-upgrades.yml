@@ -1,0 +1,71 @@
+---
+# 자동 업데이트 중지 (프로젝트 기간). 손지원 12/9 제안, 12/9 호스트 5대·VM 19대 적용.
+#  - unattended-upgrades 자동 설치만 끔. 패키지 목록 갱신은 켜 둠 (밀린 업데이트 수 확인용)
+#  - needrestart 를 목록만(l) 으로 → 수동 업데이트 때도 서비스를 자동 재시작하지 않음
+#  - 원래 20auto-upgrades 는 /root 에 날짜 붙여 백업
+# 실행 예 (미리보기 → 적용, 한 묶음씩 B2 → B1 → A2 → A1 → main):
+#   호스트: ansible-playbook -i ~/jammy-inventory.ini stop-auto-upgrades.yml -K -e upd_hosts=onprem -l jammy-b2 --check --diff
+#           ansible-playbook -i ~/jammy-inventory.ini stop-auto-upgrades.yml -K -e upd_hosts=onprem -l jammy-b2 -e confirm_upd=true
+#   VM:     ansible-playbook -i ~/jammy-vms.ini stop-auto-upgrades.yml -K -e upd_hosts=vms -l vm_b2 --check --diff
+#           ansible-playbook -i ~/jammy-vms.ini stop-auto-upgrades.yml -K -e upd_hosts=vms -l vm_b2 -e confirm_upd=true
+#   -l 는 한 번만 쓴다 (두 번 쓰면 마지막 것만 적용). 제외는 작은따옴표로: -l 'vm_b2:!js-b2'
+# 되돌리기: /root/20auto-upgrades.bak.* 중 가장 이른 것을 제자리로 복사하고 /etc/needrestart/conf.d/90-jammy.conf 삭제
+
+- name: 자동 업데이트 중지
+  hosts: "{{ upd_hosts }}"
+  become: true
+  gather_facts: false
+  vars:
+    confirm_upd: false
+  tasks:
+    - name: 실행 잠금 확인
+      ansible.builtin.assert:
+        that: [confirm_upd | bool or ansible_check_mode]
+        fail_msg: "-e confirm_upd=true 로 실행하세요."
+    - name: 호스트 이름 확인
+      ansible.builtin.command: hostname
+      register: host_name
+      changed_when: false
+      check_mode: false
+    - name: 지정한 기기인지 확인
+      ansible.builtin.assert:
+        that: [host_name.stdout == inventory_hostname]
+        fail_msg: "접속한 기기가 {{ inventory_hostname }} 가 아닙니다."
+    - name: 기존 20auto-upgrades 확인
+      ansible.builtin.stat:
+        path: /etc/apt/apt.conf.d/20auto-upgrades
+      register: au
+    - name: 기존 파일 백업
+      ansible.builtin.shell: cp -a /etc/apt/apt.conf.d/20auto-upgrades "/root/20auto-upgrades.bak.$(date +%Y%m%d%H%M%S)"
+      when: au.stat.exists
+      changed_when: true
+    - name: 자동 설치 끄기 (목록 갱신은 유지)
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        mode: "0644"
+        content: |
+          // jammy: 프로젝트 기간 자동 설치 중지 (12/9). 수동 업데이트는 주 1회 공지 후 한 대씩.
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "0";
+    - name: needrestart 폴더 확인
+      ansible.builtin.stat:
+        path: /etc/needrestart/conf.d
+      register: nr
+    - name: needrestart 자동 재시작 끄기 (목록만)
+      ansible.builtin.copy:
+        dest: /etc/needrestart/conf.d/90-jammy.conf
+        mode: "0644"
+        content: |
+          # jammy: 서비스 자동 재시작 금지. 재시작이 필요한 목록만 보여 줌.
+          $nrconf{restart} = 'l';
+      when: nr.stat.exists and nr.stat.isdir
+    - name: 적용 결과
+      ansible.builtin.shell: |
+        apt-config dump | grep -E 'APT::Periodic::(Unattended-Upgrade|Update-Package-Lists)'
+        grep -h "restart" /etc/needrestart/conf.d/90-jammy.conf 2>/dev/null || echo "needrestart 없음"
+      register: result
+      changed_when: false
+      check_mode: false
+    - name: 결과 보기
+      ansible.builtin.debug:
+        var: result.stdout_lines
