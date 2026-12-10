@@ -26,7 +26,7 @@ netplan_files:
           parameters:
             mode: active-backup
             primary: enp2s0
-            primary-reselect-policy: failure
+            primary-reselect-policy: always
             gratuitous-arp: 5
             arp-interval: 1000
             arp-ip-targets: [192.168.10.1, 192.168.20.1, 172.16.1.11, 172.16.1.13]   # 지원 12/1: 공유기 2개 + 다른 호스트 VLAN30
