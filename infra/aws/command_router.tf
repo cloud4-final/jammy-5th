@@ -1,9 +1,14 @@
 # 명령 라우터 (#63): 입구 안 HAProxy 옆 앱. lease 확인 → 지시 API 전달 / 실패 시 SQS 보관
 
-# 지시 API 받는 곳: 준혁님 답 오기 전에는 빈 값 → 라우터를 띄우지 않음
-variable "instruction_api_url" {
-  type    = string
-  default = "http://10.11.10.2:30080/v1/instructions"
+# 지시 API 받는 곳: 쉼표 목록, 앞에서부터 시도 main → a1 → a2 (#111)
+# 이름은 TARGET_URL 유지: 입구 router-apply가 ^TARGET_URL= 로 확인함 (빈 값이면 라우터 정지)
+variable "instruction_api_urls" {
+  type = list(string)
+  default = [
+    "http://10.11.10.2:30080/v1/instructions",
+    "http://10.11.20.2:30080/v1/instructions",
+    "http://10.11.30.2:30080/v1/instructions",
+  ]
 }
 
 variable "epoch_header" {
@@ -29,10 +34,11 @@ resource "aws_ssm_parameter" "router_env" {
     "LEASE_TABLE=${aws_dynamodb_table.lease.name}",
     "LEASE_ID=db-primary",
     "FORWARD_HOLDER=A",
-    "TARGET_URL=${var.instruction_api_url}",
+    "TARGET_URL=${join(",", var.instruction_api_urls)}",
     "EPOCH_HEADER=${var.epoch_header}",
     "QUEUE_URL=${aws_sqs_queue.commands.url}",
-    "FORWARD_TIMEOUT=3",
+    "CONNECT_TIMEOUT=1", # 연결 단계: 거부·초과면 다음 노드
+    "FORWARD_TIMEOUT=3", # 응답 대기: 초과면 SQS 보관
     "PORT=8081",
   ])
   tags = { Name = "jammy-edge-command-router-env", Component = "edge" }

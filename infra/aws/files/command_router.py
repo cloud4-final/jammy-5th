@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # 명령 라우터 (#63)
-import json, os, re, time, urllib.request, urllib.error
+import http.client, json, os, re, time
 from datetime import datetime
+from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import boto3
 
@@ -9,10 +10,11 @@ E = os.environ
 REGION = E.get("AWS_REGION", "ap-northeast-2")
 TABLE, LEASE_ID = E.get("LEASE_TABLE", "jammy-lease"), E.get("LEASE_ID", "db-primary")
 HOLDER = E.get("FORWARD_HOLDER", "A")
-TARGET = E["TARGET_URL"]
+TARGETS = [u.strip() for u in E["TARGET_URL"].split(",") if u.strip()]  # main→a1→a2 순서 (#111)
 EPOCH_HDR = E.get("EPOCH_HEADER", "X-Lease-Epoch")
 QUEUE = E["QUEUE_URL"]
-TIMEOUT = float(E.get("FORWARD_TIMEOUT", "3"))
+CONNECT_TIMEOUT = float(E.get("CONNECT_TIMEOUT", "1"))  # 연결 단계 (#111)
+TIMEOUT = float(E.get("FORWARD_TIMEOUT", "3"))  # 연결 후 송신·응답 대기
 VALID_SEC = 900
 PATH = "/v1/instructions"  # A 서명 재료에 path가 들어가므로 A와 같은 경로 (#89)
 SIG_HDRS = ("X-Jammy-Key-Id", "X-Jammy-Timestamp", "X-Jammy-Signature")  # 그대로 전달 (#89)
@@ -26,15 +28,36 @@ def read_lease():
     return (item.get("holder", {}).get("S"), int(item.get("epoch", {}).get("N", 0)),
             int(item.get("expires_at", {}).get("N", 0)))
 
+class ConnectFail(Exception):
+    pass
+
+def post_one(url, body, hdrs):
+    u = urlsplit(url)
+    c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=CONNECT_TIMEOUT)
+    try:
+        # 실패 분류 (#111): connect() 중 예외는 전부 ConnectFail = 요청이 안 나감 → 다음 노드 안전
+        # 전송 시작 뒤 예외(응답 시간 초과·끊김)는 그대로 올려 SQS 보관(중복 방지)
+        try:
+            c.connect()
+        except Exception as e:
+            raise ConnectFail(type(e).__name__)
+        c.sock.settimeout(TIMEOUT)  # 여기부터 응답 대기 시간 제한
+        c.request("POST", u.path or "/", body=body, headers=hdrs)
+        r = c.getresponse()
+        return r.status, r.read(), r.getheader("Content-Type")
+    finally:
+        c.close()
+
 def forward(body, epoch, sig):
     # body는 받은 bytes 그대로(서명 유지), 서명 헤더 3개도 값 그대로
-    req = urllib.request.Request(TARGET, data=body, method="POST", headers={
-        "Content-Type": "application/json", EPOCH_HDR: str(epoch), **sig})
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return r.status, r.read(), r.headers.get("Content-Type")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read(), e.headers.get("Content-Type")
+    hdrs = {"Content-Type": "application/json", EPOCH_HDR: str(epoch), **sig}
+    fails = []
+    for url in TARGETS:
+        try:
+            return post_one(url, body, hdrs) + (url,)  # 2xx·4xx·5xx 모두 첫 응답에서 멈춤
+        except ConnectFail as e:
+            fails.append(f"{urlsplit(url).hostname} {e}")
+    raise ConnectFail("; ".join(fails))
 
 RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 
@@ -118,14 +141,16 @@ class H(BaseHTTPRequestHandler):
 
         if reason is None:
             try:
-                code, resp, ctype = forward(body, epoch, sig)
+                code, resp, ctype, url = forward(body, epoch, sig)
                 if 200 <= code < 300:
-                    self.log_message("forwarded %s epoch=%s", cid, epoch)
+                    self.log_message("forwarded %s epoch=%s to %s", cid, epoch, url)
                     return self.reply(200, {"result": "forwarded", "command_id": cid})
                 if 400 <= code < 500:  # 거절(401 포함)은 보관 안 함, A 응답 그대로 (#89)
-                    self.log_message("rejected %s code=%s", cid, code)
+                    self.log_message("rejected %s code=%s by %s", cid, code, url)
                     return self.reply_raw(code, resp, ctype)
-                reason = f"forward {code}"
+                reason = f"forward {code} by {url}"
+            except ConnectFail as e:
+                reason = f"all connect failed: {e}"
             except Exception as e:
                 reason = f"forward failed: {type(e).__name__}"
 
