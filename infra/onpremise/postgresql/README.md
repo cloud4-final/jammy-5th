@@ -7,9 +7,9 @@
 
 | 서버 | 주소 | 역할 | 복제 | pgBackRest |
 |---|---|---|---|---|
-| db-main | 10.11.11.1 | 주 DB | - | WAL 보관 (`archive-push`) |
-| db-a1 | 10.11.21.1 | 대기 DB (동기 후보) | db-main에서 스트리밍, slot `db_a1` | 전체·차등 백업 실행 |
-| db-a2 | 10.11.31.1 | 대기 DB (동기 후보) | db-main에서 스트리밍, slot `db_a2` | 설정만 있음 (timer 꺼짐) |
+| db-main | 10.11.11.1 | 주 DB | - | WAL 보관 + 전체·차등 백업 |
+| db-a1 | 10.11.21.1 | 대기 DB (동기 후보) | db-main에서 스트리밍, slot `db_a1` | 주 DB일 때만 백업 |
+| db-a2 | 10.11.31.1 | 대기 DB (동기 후보) | db-main에서 스트리밍, slot `db_a2` | 주 DB일 때만 백업 |
 | db-b2 | 10.21.22.1 | 거점 B 사본 | db-main에서 스트리밍 (SSL 필수), slot `db_b2` | 없음 |
 
 - 동기 복제: `synchronous_standby_names = 'ANY 1 (db_a1, db_a2)'` (db-main `95-sync.conf`)
@@ -17,25 +17,42 @@
 
 ## 백업 (pgBackRest)
 
-- 저장소: Garage S3 (`10.11.11.5`, 버킷 `pgbackrest`, 경로 `/jammy`), stanza `jammy`
-- 보관: 전체 백업 14일 (`repo1-retention-full-type=time`)
-- WAL: db-main이 `archive_command`로 계속 보냄 (`archive_timeout = 300`)
-- 전체·차등 백업: db-a1이 대기 DB에서 실행 (`backup-standby=y`)
+2026-12-10 서버 설정 기준. 시점 복원 절차는 `PITR.md`에 있습니다.
 
-| timer | 일정 (KST) | db-a1 | db-a2 |
+| repo | 위치 | 보관 | 암호화 |
 |---|---|---|---|
-| `pgbackrest-full.timer` | 매주 일 03:00 | 켜짐 | 꺼짐 |
-| `pgbackrest-diff.timer` | 월~토 03:00 | 켜짐 | 꺼짐 |
-| `pgbackrest-restore-test.timer` | 매월 1일 04:00 | 꺼짐 | 꺼짐 |
+| repo2 | Garage S3 (`10.11.11.5`, 버킷 `pgbackrest`, 경로 `/jammy_enc`) | 전체 백업 14일 | aes-256-cbc |
+| repo3 | AWS S3 (`jammy-hybrid-backup-2026`, 경로 `/pgbackrest/jammy`) | 전체 백업 14일 | aes-256-cbc |
 
-- db-a2는 백업이 겹치지 않도록 timer를 꺼 둔 예비입니다.
+- stanza `jammy`. 옛 평문 저장소 repo1(`/jammy`)은 12/10 설정에서 뺐습니다.
+- 암호화 비밀번호는 AWS SSM `/jammy/pgbackrest/cipher-pass`에 보관합니다 (역할 `jammy-pgbackrest-cipher`).
+- WAL: db-main이 `archive_command`로 repo2와 repo3에 함께 보냄 (`archive_timeout = 300`, `archive-async=y`)
+- 전체·차등 백업: `pgbr-backup-if-primary.sh`가 **주 DB에서만** 실행합니다. 대기 DB에서는 건너뜁니다. repo2, repo3 순서로 백업하고 각각 `verify`합니다. 한쪽이 실패해도 다른 쪽은 진행하고, 실패가 있으면 종료 코드 1로 끝나 경보가 울립니다.
+- 그래서 timer는 db-main·db-a1·db-a2 모두 켜 두고, 전환 후 새 주 DB가 자동으로 백업을 이어받습니다.
+
+| timer | 일정 (KST) | db-main | db-a1 | db-a2 |
+|---|---|---|---|---|
+| `pgbackrest-full.timer` | 매주 일 03:00 | 켜짐 | 켜짐 | 켜짐 |
+| `pgbackrest-diff.timer` | 월~토 03:00 | 켜짐 | 켜짐 | 켜짐 |
+| `pgbackrest-restore-test.timer` | 매월 1일 04:00 | 꺼짐 | 꺼짐 | 꺼짐 |
+
 - 복원 시험(`common/pgbr-restore-test.sh`)은 별도 폴더에 복원해 5433 포트로 띄워 확인한 뒤 지웁니다. 운영 DB와 S3의 WAL은 건드리지 않습니다. timer는 아직 켜지 않았습니다.
+
+### 백업 지표
+
+- `common/metrics/jammy-pgbackrest-metrics.py` → 서버의 `/usr/local/bin/`. `jammy-pgbackrest-metrics.timer`가 5분마다 실행합니다.
+- 결과는 `/var/lib/prometheus/node-exporter/pgbackrest.prom`에 쓰고, node-exporter가 내보냅니다.
+- jammy-obs 경보: `PgBackRestBackupStale`(26시간 성공 없음), `PgBackRestBackupFailed`(info 실패 또는 백업 unit 실패)
+- 알려진 한계: 지표에 repo 구분이 없어, 한 저장소만 오래되면 Stale 경보가 울리지 않습니다. 이 경우는 백업 unit 실패(종료 코드 1)로 Failed 경보가 잡습니다.
 
 ## 파일 구성
 
     common/
       systemd/                    백업·복원 시험 service와 timer (db-a1·db-a2 같은 파일)
+      pgbr-backup-if-primary.sh   /usr/local/sbin/ 에 둠
       pgbr-restore-test.sh        /usr/local/sbin/ 에 둠
+      metrics/                    백업 지표 스크립트 (/usr/local/bin/)
+    PITR.md                       시점 복원 절차
     db-main/  conf.d/ pg_hba.conf pgbackrest.conf
     db-a1/    conf.d/ pg_hba.conf pgbackrest.conf postgresql.auto.conf
     db-a2/    conf.d/ pg_hba.conf pgbackrest.conf postgresql.auto.conf
@@ -61,7 +78,7 @@
 `<비밀값>` 자리의 실제 값은 서버에만 있습니다. 이 저장소, 문서, 채팅에 쓰지 않습니다.
 
 - `postgresql.auto.conf`의 `primary_conninfo` 비밀번호 (복제 계정 `replicator`)
-- `pgbackrest.conf`의 S3 키와 암호화 비밀번호
+- `pgbackrest.conf`의 S3 키와 암호화 비밀번호 (repo2, repo3)
 
 ## 알려진 문제 (이 PR에서는 고치지 않음)
 

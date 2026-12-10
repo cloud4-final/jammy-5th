@@ -1,9 +1,9 @@
 [Unit]
-Description=pgBackRest %i backup (stanza jammy)
+Description=pgBackRest %i backup if primary (stanza jammy, repo2 /jammy_enc)
 After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 User=postgres
-ExecStart=/usr/bin/pgbackrest --stanza=jammy --type=%i backup
+ExecStart=/usr/local/sbin/pgbr-backup-if-primary.sh %i
