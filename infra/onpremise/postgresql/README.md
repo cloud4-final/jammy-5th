@@ -38,7 +38,7 @@
 | `pgbackrest-full.timer` | 매주 일 03:00 | 켜짐 | 켜짐 | 켜짐 | 켜짐 (repo3만) |
 | `pgbackrest-diff.timer` | 월~토 03:00 | 켜짐 | 켜짐 | 켜짐 | 켜짐 (repo3만) |
 | `pgbackrest-restore-test.timer` | 매월 1일 04:00 | 없음 | 꺼짐 | 꺼짐 | 없음 |
-| `jammy-pgbackrest-metrics.timer` | 5분마다 | 켜짐 | 켜짐 | 켜짐 | 없음 (승격 전에 설치 필요) |
+| `jammy-pgbackrest-metrics.timer` | 5분마다 | 켜짐 | 켜짐 | 켜짐 | 켜짐 (12/11) |
 
 - db-b1은 별도 stanza `jammy-b1`로 매일 03:30 전체 백업합니다. 파일은 `db-b1/`, 본체 쪽 중계 스크립트는 `../hosts/jammy-b1/b1-pgbackrest-relay.sh`입니다.
 
@@ -47,6 +47,7 @@
 ### 백업 지표
 
 - `common/metrics/jammy-pgbackrest-metrics.py` → 서버의 `/usr/local/bin/`. `jammy-pgbackrest-metrics.timer`가 5분마다 실행합니다.
+- 지표 스크립트는 `--stanza`를 붙여 부릅니다(기본 `jammy`, db-b1은 drop-in으로 `jammy-b1`). stanza 없이 부르면 `[global]`의 저장소만 보여서 repo3(AWS)가 빠졌습니다(12/11 수정). 저장소별 `jammy_pgbackrest_repo_ok`, `jammy_pgbackrest_repo_last_success_timestamp_seconds`도 냅니다.
 - 결과는 `/var/lib/prometheus/node-exporter/pgbackrest.prom`에 쓰고, node-exporter가 내보냅니다.
 - jammy-obs 경보: `PgBackRestBackupStale`(26시간 성공 없음), `PgBackRestBackupFailed`(info 실패 또는 백업 unit 실패)
 - 알려진 한계: 지표에 repo 구분이 없어, 한 저장소만 오래되면 Stale 경보가 울리지 않습니다. 이 경우는 백업 unit 실패(종료 코드 1)로 Failed 경보가 잡습니다.
