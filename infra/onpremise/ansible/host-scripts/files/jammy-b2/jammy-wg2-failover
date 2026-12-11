@@ -1,3 +1,4 @@
 REMOTE=10.11.0.0/16
 PEERS="10.100.12.1 10.100.12.4"
 DRY_RUN=0
+TEXTFILE_DIR=/var/lib/node_exporter/textfile

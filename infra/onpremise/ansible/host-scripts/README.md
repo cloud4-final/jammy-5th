@@ -36,4 +36,4 @@ gw-failover, wg2-failover는 전환 상태를 지표 파일(`jammy_gw.prom`, `ja
 
 - main, a1, a2: `/var/lib/prometheus/node-exporter`
 - b1: `/var/lib/node_exporter/textfile`
-- b2: 설정 없음. b2의 node-exporter에 지표 파일 폴더 설정이 없어서 지표를 쓰지 않습니다 (관측 담당과 협의 필요).
+- b2: `/var/lib/node_exporter/textfile`. 12/11에 손으로 켜던 node-exporter를 서비스(`node_exporter.service`)로 바꾸며 폴더 설정을 추가했습니다.
