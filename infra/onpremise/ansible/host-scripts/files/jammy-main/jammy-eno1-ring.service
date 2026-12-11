@@ -1,0 +1,14 @@
+[Unit]
+Description=main eno1 ring buffer 4096 (12/11 wg2 오전환 대책)
+BindsTo=sys-subsystem-net-devices-eno1.device
+After=sys-subsystem-net-devices-eno1.device
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/ethtool -G eno1 rx 4096 tx 4096
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
