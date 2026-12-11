@@ -1,0 +1,9 @@
+table inet jammy_mss {}
+delete table inet jammy_mss
+table inet jammy_mss {
+  chain clamp {
+    type filter hook forward priority mangle; policy accept;
+    oifname "wg-aws" tcp flags syn tcp option maxseg size set 1240
+    iifname "wg-aws" tcp flags syn tcp option maxseg size set 1240
+  }
+}
