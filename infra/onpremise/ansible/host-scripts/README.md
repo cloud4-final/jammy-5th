@@ -37,3 +37,11 @@ gw-failover, wg2-failover는 전환 상태를 지표 파일(`jammy_gw.prom`, `ja
 - main, a1, a2: `/var/lib/prometheus/node-exporter`
 - b1: `/var/lib/node_exporter/textfile`
 - b2: `/var/lib/node_exporter/textfile`. 12/11에 손으로 켜던 node-exporter를 서비스(`node_exporter.service`)로 바꾸며 폴더 설정을 추가했습니다.
+
+## main 랜카드 링 버퍼 (nic-ring)
+
+main의 `eno1` 받기·보내기 칸(링 버퍼)을 256에서 4096으로 늘리는 서비스(`jammy-eno1-ring.service`)입니다. 12/11 12:49 부하 시험 때 칸이 넘쳐 wg2가 Tailscale로 잘못 전환된 뒤 지원님이 추가했습니다. netplan `.link` 파일이 이미 있어서 서비스 방식으로 했습니다.
+
+- 이 파일을 바꿔서 배포하면 서비스가 다시 실행되고, 그 순간 main 랜이 몇 초 끊깁니다. 시간을 정해서 배포하세요.
+- 플레이북은 이 서비스를 켜 두기(enable)만 하고 실행하지 않습니다. 부팅 때만 실행됩니다. 그래서 서버에서 `inactive`로 보여도 정상입니다 (12/11 17:35 지원님이 손으로 4096 적용).
+- 값을 바꾸려면 파일을 고쳐 배포한 뒤, 시간을 정해서 `systemctl start jammy-eno1-ring.service`를 따로 실행하세요.

@@ -1,5 +1,5 @@
 ---
-# 본체(KVM 호스트 5대) 스크립트와 서비스: 공유기 전환, wg2 전환, 공유기 확인, B1 백업 중계.
+# 본체(KVM 호스트 5대) 스크립트와 서비스: 공유기 전환, wg2 전환, 공유기 확인, B1 백업 중계, main 랜카드 링 버퍼.
 # 같은 스크립트는 files/common/ 에 하나만, 본체마다 다른 값(/etc/default/...)은 files/<호스트>/ 에 둔다.
 # WireGuard 설정은 키 때문에 여기서 관리하지 않음 (../../hosts/ 사본 참고). 방화벽은 ../host-fw/.
 # 파일이 바뀐 부분의 서비스만 다시 시작한다. 바뀐 게 없으면 아무것도 재시작하지 않는다.
@@ -14,16 +14,19 @@
   vars:
     confirm_host_scripts: false
     host_scripts_parts:
-      jammy-main: [gw-failover, wg2-failover]
+      jammy-main: [gw-failover, wg2-failover, nic-ring]
       jammy-a1: [gw-failover, wg2-failover, router-probe]
       jammy-a2: [gw-failover]
       jammy-b1: [wg2-failover, b1-relay]
       jammy-b2: [wg2-failover]
+    # 켜는 순간 랜이 끊기는 서비스: 플레이북은 enable만, 실행은 부팅 때만
+    host_scripts_nostart: [nic-ring]
     host_scripts_unit:
       gw-failover: jammy-gw-failover.service
       wg2-failover: jammy-wg2-failover.service
       router-probe: jammy-router-probe.timer
       b1-relay: b1-pgbackrest-relay.timer
+      nic-ring: jammy-eno1-ring.service
     host_scripts_files:
       gw-failover:
         - {src: common/jammy-gw-failover.sh, dest: /usr/local/sbin/jammy-gw-failover.sh, mode: "0755"}
@@ -42,6 +45,9 @@
         - {src: common/b1-pgbackrest-relay.sh, dest: /usr/local/sbin/b1-pgbackrest-relay.sh, mode: "0755"}
         - {src: common/b1-pgbackrest-relay.service, dest: /etc/systemd/system/b1-pgbackrest-relay.service, mode: "0644"}
         - {src: common/b1-pgbackrest-relay.timer, dest: /etc/systemd/system/b1-pgbackrest-relay.timer, mode: "0644"}
+      # 주의: 이 파일이 바뀌면 서비스가 다시 실행되어 main 랜이 몇 초 끊김 (12/11 지원)
+      nic-ring:
+        - {src: "{{ inventory_hostname }}/jammy-eno1-ring.service", dest: /etc/systemd/system/jammy-eno1-ring.service, mode: "0644"}
     my_parts: "{{ host_scripts_parts[inventory_hostname] | default([]) }}"
   tasks:
     - name: 실행 잠금 확인 (--check 는 잠금 없이 미리보기 가능)
@@ -85,5 +91,5 @@
       ansible.builtin.systemd:
         name: "{{ host_scripts_unit[item] }}"
         enabled: true
-        state: "{{ 'restarted' if (host_scripts_files[item] | map(attribute='dest') | intersect(changed_dests) | length > 0) else 'started' }}"
+        state: "{{ omit if item in host_scripts_nostart else 'restarted' if (host_scripts_files[item] | map(attribute='dest') | intersect(changed_dests) | length > 0) else 'started' }}"
       loop: "{{ my_parts }}"
