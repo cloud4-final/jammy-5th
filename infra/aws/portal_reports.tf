@@ -8,10 +8,11 @@ variable "b1_ops_prefix" {
 
   validation {
     condition = var.b1_ops_prefix == "" || (
+      startswith(var.b1_ops_prefix, "jammy-meter/jammy-a/") && # archiver-a 쓰기 범위 밖이면 사본이 있을 수 없음
       endswith(var.b1_ops_prefix, "/") &&
       !startswith("jammy-meter/jammy-a/recovery-test/mwgl-25/", var.b1_ops_prefix)
     )
-    error_message = "b1_ops_prefix는 /로 끝나야 하고, 시험 경로를 포함하는 상위 경로면 안 된다."
+    error_message = "b1_ops_prefix는 jammy-meter/jammy-a/ 아래(archiver-a 쓰기 범위)여야 하고, /로 끝나야 하며, 시험 경로를 포함하는 상위 경로면 안 된다."
   }
 }
 
