@@ -9,8 +9,9 @@ import boto3
 E = os.environ
 REGION = E.get("AWS_REGION", "ap-northeast-2")
 TABLE, LEASE_ID = E.get("LEASE_TABLE", "jammy-lease"), E.get("LEASE_ID", "db-primary")
-HOLDER = E.get("FORWARD_HOLDER", "A")
-TARGETS = [u.strip() for u in E["TARGET_URL"].split(",") if u.strip()]  # main→a1→a2 순서 (#111)
+urls = lambda v: [u.strip() for u in v.split(",") if u.strip()]
+TARGETS = urls(E["TARGET_URL"])  # A: main→a1→a2 순서 (#111)
+TARGETS_B = urls(E.get("TARGET_URL_B", ""))  # B: cp-b2만, 비면 B는 보관 (#135)
 EPOCH_HDR = E.get("EPOCH_HEADER", "X-Lease-Epoch")
 QUEUE = E["QUEUE_URL"]
 CONNECT_TIMEOUT = float(E.get("CONNECT_TIMEOUT", "1"))  # 연결 단계 (#111)
@@ -35,8 +36,7 @@ def post_one(url, body, hdrs):
     u = urlsplit(url)
     c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=CONNECT_TIMEOUT)
     try:
-        # 실패 분류 (#111): connect() 중 예외는 전부 ConnectFail = 요청이 안 나감 → 다음 노드 안전
-        # 전송 시작 뒤 예외(응답 시간 초과·끊김)는 그대로 올려 SQS 보관(중복 방지)
+        # connect 실패 = 요청 안 나감 → 다음 노드, 전송 뒤 예외는 SQS 보관(중복 방지) (#111)
         try:
             c.connect()
         except Exception as e:
@@ -48,13 +48,13 @@ def post_one(url, body, hdrs):
     finally:
         c.close()
 
-def forward(body, epoch, sig):
+def forward(body, epoch, sig, targets):
     # body는 받은 bytes 그대로(서명 유지), 서명 헤더 3개도 값 그대로
     hdrs = {"Content-Type": "application/json", EPOCH_HDR: str(epoch), **sig}
     fails = []
-    for url in TARGETS:
+    for url in targets:  # 주인 목록만, A·B 섞지 않음 (#135)
         try:
-            return post_one(url, body, hdrs) + (url,)  # 2xx·4xx·5xx 모두 첫 응답에서 멈춤
+            return post_one(url, body, hdrs) + (url,)  # 응답 오면 코드 무관 멈춤
         except ConnectFail as e:
             fails.append(f"{urlsplit(url).hostname} {e}")
     raise ConnectFail("; ".join(fails))
@@ -75,7 +75,7 @@ def to_unix(v):
         return None
 
 def valid_until(msg, received):
-    # min(body valid_until, 받은 시각+900초), RFC3339가 아니거나 없으면 None (#98)
+    # min(valid_until, 받은 시각+900), 형식 오류면 None (#98)
     v = to_unix(msg.get("valid_until"))
     return None if v is None else min(v, received + VALID_SEC)
 
@@ -123,7 +123,7 @@ class H(BaseHTTPRequestHandler):
         body = self.rfile.read(n)
         try:
             msg = json.loads(body)
-            cid = msg.get("instruction_id")  # 있으면 이것만 검사, 없을 때만 command_id (#89)
+            cid = msg.get("instruction_id")  # 없을 때만 command_id (#89)
             cid = msg.get("command_id") if cid is None else cid
             assert isinstance(cid, str) and 0 < len(cid) <= 128
         except Exception:
@@ -131,21 +131,24 @@ class H(BaseHTTPRequestHandler):
 
         reason = None
         try:
-            holder, epoch, exp = read_lease()
-            if holder != HOLDER:
+            holder, epoch, exp = read_lease()  # 강한 일관성 읽기 (#135)
+            targets = {"A": TARGETS, "B": TARGETS_B}.get(holder)
+            if targets is None:
                 reason = f"holder={holder}"
             elif exp <= time.time():
                 reason = "lease expired"
+            elif not targets:
+                reason = f"holder={holder}, no target"
         except Exception as e:
             reason = f"lease read failed: {type(e).__name__}"
 
         if reason is None:
             try:
-                code, resp, ctype, url = forward(body, epoch, sig)
+                code, resp, ctype, url = forward(body, epoch, sig, targets)
                 if 200 <= code < 300:
                     self.log_message("forwarded %s epoch=%s to %s", cid, epoch, url)
                     return self.reply(200, {"result": "forwarded", "command_id": cid})
-                if 400 <= code < 500:  # 거절(401 포함)은 보관 안 함, A 응답 그대로 (#89)
+                if 400 <= code < 500:  # 거절은 보관 없이 그대로 (#89)
                     self.log_message("rejected %s code=%s by %s", cid, code, url)
                     return self.reply_raw(code, resp, ctype)
                 reason = f"forward {code} by {url}"
