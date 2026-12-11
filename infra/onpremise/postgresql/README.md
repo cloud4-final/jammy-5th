@@ -1,6 +1,6 @@
 # PostgreSQL 복제·백업 설정
 
-온프레미스 PostgreSQL 17 서버 4대의 실제 설정 파일입니다. 2026-12-02에 각 서버에서 가져왔습니다.
+온프레미스 PostgreSQL 17 서버 5대의 실제 설정 파일입니다. 2026-12-02에 처음 가져왔고, 2026-12-11에 서버와 다시 맞췄습니다.
 비밀번호와 S3 키는 서버 안에서 `<비밀값>`으로 바꾼 뒤 가져왔습니다. 실제 값은 이 저장소에 없습니다.
 
 ## 서버 구성
@@ -10,7 +10,8 @@
 | db-main | 10.11.11.1 | 주 DB | - | WAL 보관 + 전체·차등 백업 |
 | db-a1 | 10.11.21.1 | 대기 DB (동기 후보) | db-main에서 스트리밍, slot `db_a1` | 주 DB일 때만 백업 |
 | db-a2 | 10.11.31.1 | 대기 DB (동기 후보) | db-main에서 스트리밍, slot `db_a2` | 주 DB일 때만 백업 |
-| db-b2 | 10.21.22.1 | 거점 B 사본 | db-main에서 스트리밍 (SSL 필수), slot `db_b2` | 없음 |
+| db-b2 | 10.21.22.1 | 거점 B 사본 (A 전체 장애 때 승격) | db-main에서 스트리밍 (SSL 필수), slot `db_b2` | 주 DB일 때만 백업, AWS(repo3)만 |
+| db-b1 | 거점 B1 | B1 정산 DB (따로 운영) | - | stanza `jammy-b1`, 매일 03:30 전체 백업 |
 
 - 동기 복제: `synchronous_standby_names = 'ANY 1 (db_a1, db_a2)'` (db-main `95-sync.conf`)
 - WAL 보존: `wal_keep_size = 1GB`, `max_slot_wal_keep_size = 10GB`
@@ -28,13 +29,18 @@
 - 암호화 비밀번호는 AWS SSM `/jammy/pgbackrest/cipher-pass`에 보관합니다 (역할 `jammy-pgbackrest-cipher`).
 - WAL: db-main이 `archive_command`로 repo2와 repo3에 함께 보냄 (`archive_timeout = 300`, `archive-async=y`)
 - 전체·차등 백업: `pgbr-backup-if-primary.sh`가 **주 DB에서만** 실행합니다. 대기 DB에서는 건너뜁니다. repo2, repo3 순서로 백업하고 각각 `verify`합니다. 한쪽이 실패해도 다른 쪽은 진행하고, 실패가 있으면 종료 코드 1로 끝나 경보가 울립니다.
-- 그래서 timer는 db-main·db-a1·db-a2 모두 켜 두고, 전환 후 새 주 DB가 자동으로 백업을 이어받습니다.
+- 저장소마다 실패하면 2분 쉬고 최대 3번 시도합니다 (매일 03:00 무렵 약 80초 인터넷 끊김 대비, #116).
+- 찍을 저장소는 `PGBR_REPOS`로 고릅니다. 기본값 `2 3`. db-b2는 drop-in(`db-b2/systemd/.../10-repo3-only.conf`)으로 `3`만 씁니다. A가 죽어 승격되면 A 현장 Garage(repo2)도 같이 죽어 있기 때문입니다 (#119).
+- 그래서 timer는 db-main·db-a1·db-a2·db-b2 모두 켜 두고, 전환 후 새 주 DB가 자동으로 백업을 이어받습니다.
 
-| timer | 일정 (KST) | db-main | db-a1 | db-a2 |
-|---|---|---|---|---|
-| `pgbackrest-full.timer` | 매주 일 03:00 | 켜짐 | 켜짐 | 켜짐 |
-| `pgbackrest-diff.timer` | 월~토 03:00 | 켜짐 | 켜짐 | 켜짐 |
-| `pgbackrest-restore-test.timer` | 매월 1일 04:00 | 꺼짐 | 꺼짐 | 꺼짐 |
+| timer | 일정 (KST) | db-main | db-a1 | db-a2 | db-b2 |
+|---|---|---|---|---|---|
+| `pgbackrest-full.timer` | 매주 일 03:00 | 켜짐 | 켜짐 | 켜짐 | 켜짐 (repo3만) |
+| `pgbackrest-diff.timer` | 월~토 03:00 | 켜짐 | 켜짐 | 켜짐 | 켜짐 (repo3만) |
+| `pgbackrest-restore-test.timer` | 매월 1일 04:00 | 없음 | 꺼짐 | 꺼짐 | 없음 |
+| `jammy-pgbackrest-metrics.timer` | 5분마다 | 켜짐 | 켜짐 | 켜짐 | 없음 (승격 전에 설치 필요) |
+
+- db-b1은 별도 stanza `jammy-b1`로 매일 03:30 전체 백업합니다. 파일은 `db-b1/`, 본체 쪽 중계 스크립트는 `../hosts/jammy-b1/b1-pgbackrest-relay.sh`입니다.
 
 - 복원 시험(`common/pgbr-restore-test.sh`)은 별도 폴더에 복원해 5433 포트로 띄워 확인한 뒤 지웁니다. 운영 DB와 S3의 WAL은 건드리지 않습니다. timer는 아직 켜지 않았습니다.
 
@@ -48,7 +54,7 @@
 ## 파일 구성
 
     common/
-      systemd/                    백업·복원 시험 service와 timer (db-a1·db-a2 같은 파일)
+      systemd/                    백업·복원 시험·백업 지표 service와 timer, node-exporter 방화벽 (DB VM 공통)
       pgbr-backup-if-primary.sh   /usr/local/sbin/ 에 둠
       pgbr-restore-test.sh        /usr/local/sbin/ 에 둠
       metrics/                    백업 지표 스크립트 (/usr/local/bin/)
@@ -56,7 +62,8 @@
     db-main/  conf.d/ pg_hba.conf pgbackrest.conf
     db-a1/    conf.d/ pg_hba.conf pgbackrest.conf postgresql.auto.conf
     db-a2/    conf.d/ pg_hba.conf pgbackrest.conf postgresql.auto.conf
-    db-b2/    postgresql.auto.conf
+    db-b2/    conf.d/ pgbackrest.conf postgresql.auto.conf systemd/pgbackrest-backup@.service.d/
+    db-b1/    conf.d/ pgbackrest.conf systemd/
 
 서버 안 위치:
 
@@ -65,7 +72,7 @@
 | `conf.d/*.conf`, `pg_hba.conf` | `/etc/postgresql/17/main/` |
 | `postgresql.auto.conf` | `/var/lib/postgresql/17/main/` |
 | `pgbackrest.conf` | `/etc/pgbackrest/` |
-| `common/systemd/*` | `/etc/systemd/system/` |
+| `common/systemd/*`, `db-*/systemd/*` | `/etc/systemd/system/` |
 
 올리지 않은 파일:
 
@@ -85,4 +92,5 @@
 - db-main `listen_addresses`가 두 파일에 있습니다. `90-jammy.conf`는 `'localhost,10.11.11.1'`, `90-replication.conf`는 `'*'`입니다. 뒤 파일이 이겨서 실제 값은 `'*'`입니다. 접속 제한은 `pg_hba.conf`가 합니다.
 - 복제 접속 SSL이 서버마다 다릅니다. db-b2는 `sslmode=require` + `hostssl`, db-a1·db-a2는 `sslmode=prefer` + `host`입니다.
 - db-main `pg_hba.conf`에 시험용 `jammy_exp` 접속이 남아 있습니다. 정리 여부는 아직 정하지 않았습니다.
+- db-main·a1·a2 `pg_hba.conf` 맨 위의 `jammy_monitor` 6줄(task15)은 감시 계정 접속입니다. 12/11에 서버에서 가져왔습니다.
 - 복원 시험 timer가 꺼져 있어 자동 복원 시험은 아직 돌지 않습니다.
