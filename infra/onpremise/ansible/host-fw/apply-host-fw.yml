@@ -14,7 +14,7 @@
   vars:
     confirm_host_fw: false
     obs_target_ip: 100.81.193.75
-    obs_ports: [8428, 9428]
+    obs_ports: [8428, 9428, 4317]
     host_fw_src_cidr: "{{ '10.11.0.0/16' if inventory_hostname in groups['onprem_a'] else '10.21.0.0/16' }}"
     host_fw_mss_ifaces: "{{ ['wg2', 'wg-aws', 'wg-d1'] if inventory_hostname == 'jammy-main' else ['wg2', 'wg-aws'] }}"
     host_fw_mss: 1240
