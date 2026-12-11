@@ -8,7 +8,7 @@ INTERVAL=5
 FAIL_MAX=3
 OK_NEED=12
 MIN_HOLD=120
-TXT=/var/lib/node_exporter/textfile_collector/jammy_gw.prom
+TXT=${TEXTFILE_DIR:-/var/lib/node_exporter/textfile_collector}/jammy_gw.prom  # 지표 폴더는 /etc/default 의 TEXTFILE_DIR (12/11)
 log() { logger -t jammy-gw-failover "$*"; }
 src1() { ip -4 -o addr show dev "$V10_DEV" | awk '{print $4}' | cut -d/ -f1 | head -1; }
 up1() {

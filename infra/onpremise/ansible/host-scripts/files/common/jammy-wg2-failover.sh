@@ -6,7 +6,7 @@ FAIL_MAX=3
 OK_NEED=12
 MIN_HOLD=120
 PRIO=5000
-TXT=/var/lib/node_exporter/textfile_collector/jammy_wg2.prom
+TXT=${TEXTFILE_DIR:-/var/lib/node_exporter/textfile_collector}/jammy_wg2.prom  # 지표 폴더는 /etc/default 의 TEXTFILE_DIR (12/11)
 log() { logger -t jammy-wg2-failover "$*"; }
 up() {
   for p in $PEERS; do ping -c1 -W1 "$p" >/dev/null 2>&1 && return 0; done

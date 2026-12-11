@@ -1,0 +1,10 @@
+[Unit]
+Description=Check site A routers every 20 seconds
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=20s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
