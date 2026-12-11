@@ -1,0 +1,5 @@
+[Unit]
+Description=relay db-b1 pgBackRest metrics
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/b1-pgbackrest-relay.sh

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+output_file=$1
+shift
+scratch=$(mktemp "${output_file}.XXXXXX")
+trap 'rm -f "$scratch"' EXIT
+
+{
+    printf '# HELP jammy_router_probe_success Whether the site router responded to an ICMP probe.\n'
+    printf '# TYPE jammy_router_probe_success gauge\n'
+    for target in "$@"; do
+        IFS=, read -r router interface address <<< "$target"
+        if ping -I "$interface" -c 1 -W 2 "$address" >/dev/null 2>&1; then
+            success=1
+        else
+            success=0
+        fi
+        printf 'jammy_router_probe_success{router="%s",vantage="%s"} %s\n' "$router" "$(hostname -s)" "$success"
+    done
+    printf '# HELP jammy_router_probe_timestamp_seconds Unix timestamp of the last completed site router probe.\n'
+    printf '# TYPE jammy_router_probe_timestamp_seconds gauge\n'
+    printf 'jammy_router_probe_timestamp_seconds %s\n' "$(date +%s)"
+} > "$scratch"
+
+chmod 0644 "$scratch"
+mv -f "$scratch" "$output_file"

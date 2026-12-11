@@ -1,0 +1,4 @@
+REMOTE=10.21.0.0/16
+PEERS="10.100.12.2 10.100.12.3"
+DRY_RUN=0
+TEXTFILE_DIR=/var/lib/prometheus/node-exporter

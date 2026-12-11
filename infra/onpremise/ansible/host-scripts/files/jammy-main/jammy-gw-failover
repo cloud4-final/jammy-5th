@@ -1,0 +1,4 @@
+V10_DEV=bond0.10
+V20_DEV=bond0.20
+DRY_RUN=0
+TEXTFILE_DIR=/var/lib/prometheus/node-exporter
