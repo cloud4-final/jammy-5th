@@ -10,8 +10,9 @@ if [ "$IN_RECOVERY" != "f" ]; then
   echo "standby (pg_is_in_recovery=$IN_RECOVERY): $TYPE backup skipped"
   exit 0
 fi
+REPOS="${PGBR_REPOS:-2 3}"  # 찍을 저장소. db-b2는 drop-in으로 3만 (A 현장 Garage가 같이 죽는 상황)
 RC=0
-for R in 2 3; do
+for R in $REPOS; do
   OK=0
   for TRY in 1 2 3; do
     echo "primary: $TYPE backup to repo$R (try $TRY)"
