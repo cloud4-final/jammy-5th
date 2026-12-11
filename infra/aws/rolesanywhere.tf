@@ -68,10 +68,42 @@ resource "aws_iam_role_policy" "site_lease" {
   policy   = data.aws_iam_policy_document.site_lease.json
 }
 
+# archiver 전용 역할 (#113): 계량 S3 업로드만. dispatcher 인증서(site-*)와 분리
+# 신뢰: 같은 trust anchor + 인증서 CN이 archiver-<거점>일 때만
+data "aws_iam_policy_document" "archiver_trust" {
+  for_each = local.sites
+
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"]
+    principals {
+      type        = "Service"
+      identifiers = ["rolesanywhere.amazonaws.com"]
+    }
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:SourceArn"
+      values   = [aws_rolesanywhere_trust_anchor.sites.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:PrincipalTag/x509Subject/CN"
+      values   = ["archiver-${each.key}"]
+    }
+  }
+}
+
+resource "aws_iam_role" "archiver" {
+  for_each           = local.sites
+  name               = "jammy-archiver-${each.key}"
+  assume_role_policy = data.aws_iam_policy_document.archiver_trust[each.key].json
+  tags               = { Component = "meter" }
+}
+
 resource "aws_rolesanywhere_profile" "sites" {
   name             = "jammy-sites"
   enabled          = true
-  role_arns        = [for r in aws_iam_role.site : r.arn]
+  role_arns        = concat([for r in aws_iam_role.site : r.arn], [for r in aws_iam_role.archiver : r.arn])
   duration_seconds = 3600
   tags             = { Component = "lease" }
 }
