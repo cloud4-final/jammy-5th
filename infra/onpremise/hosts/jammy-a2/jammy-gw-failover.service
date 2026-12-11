@@ -1,0 +1,12 @@
+[Unit]
+Description=JAMMY router1 to router2 default route failover
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/jammy-gw-failover.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

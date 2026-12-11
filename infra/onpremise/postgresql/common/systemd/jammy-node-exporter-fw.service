@@ -1,0 +1,12 @@
+[Unit]
+Description=Restrict prometheus-node-exporter port 9100 to site-a vmagent nodes
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c "iptables -N JAMMY_NODE_EXPORTER 2>/dev/null || iptables -F JAMMY_NODE_EXPORTER; iptables -C INPUT -p tcp --dport 9100 -j JAMMY_NODE_EXPORTER 2>/dev/null || iptables -I INPUT 1 -p tcp --dport 9100 -j JAMMY_NODE_EXPORTER; iptables -A JAMMY_NODE_EXPORTER -s 127.0.0.1 -j ACCEPT; iptables -A JAMMY_NODE_EXPORTER -s 10.11.20.2 -j ACCEPT; iptables -A JAMMY_NODE_EXPORTER -s 10.11.30.2 -j ACCEPT; iptables -A JAMMY_NODE_EXPORTER -j DROP"
+ExecStop=/bin/sh -c "iptables -D INPUT -p tcp --dport 9100 -j JAMMY_NODE_EXPORTER 2>/dev/null || true; iptables -F JAMMY_NODE_EXPORTER 2>/dev/null || true; iptables -X JAMMY_NODE_EXPORTER 2>/dev/null || true"
+
+[Install]
+WantedBy=multi-user.target

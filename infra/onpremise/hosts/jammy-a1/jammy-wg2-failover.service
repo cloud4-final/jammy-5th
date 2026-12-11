@@ -1,0 +1,12 @@
+[Unit]
+Description=JAMMY wg2 to Tailscale failover
+After=network-online.target wg-quick@wg2.service tailscaled.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/jammy-wg2-failover.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

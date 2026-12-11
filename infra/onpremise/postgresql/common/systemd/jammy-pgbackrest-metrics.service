@@ -1,0 +1,7 @@
+[Unit]
+Description=Export pgBackRest metrics for node_exporter textfile collector
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/jammy-pgbackrest-metrics.py
