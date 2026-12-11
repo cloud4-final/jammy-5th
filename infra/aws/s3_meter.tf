@@ -1,4 +1,4 @@
-# 계량 원본 백업 (#106): 거점 역할 → files 버킷 jammy-meter/jammy-<거점>/ 아래만
+# 계량 원본 백업 (#106, #113): archiver 역할 → files 버킷 jammy-meter/jammy-<거점>/ 아래만
 # SSE-S3(AES256)라 KMS 권한 불필요
 locals {
   meter_prefix = { for s in local.sites : s => "jammy-meter/jammy-${s}/" }
@@ -30,6 +30,6 @@ data "aws_iam_policy_document" "site_meter" {
 resource "aws_iam_role_policy" "site_meter" {
   for_each = local.sites
   name     = "s3-meter-upload"
-  role     = aws_iam_role.site[each.key].id
+  role     = aws_iam_role.archiver[each.key].id
   policy   = data.aws_iam_policy_document.site_meter[each.key].json
 }
