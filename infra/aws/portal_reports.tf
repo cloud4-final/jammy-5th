@@ -4,7 +4,7 @@
 variable "b1_ops_prefix" {
   description = "B1 Airflow 운영 마감 사본 경로 (예: jammy-meter/jammy-a/close/). null(기본)이면 시험 경로만, 빈 문자열은 거부"
   type        = string
-  default     = null
+  default     = "jammy-meter/jammy-a/sealed/" # 다정님 회신 (#131)
   nullable    = true
 
   validation {
