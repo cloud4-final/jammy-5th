@@ -15,4 +15,4 @@
 | `wireguard/mss.nft` | `/etc/wireguard/mss-*.nft` | 본체별 | 옛 MSS 규칙. `host-fw`의 `jammy_host_mss`로 옮겨 가는 중 |
 
 - 방화벽(`jammy_host_nat`, `jammy_host_mss`)은 `../ansible/host-fw/`가 관리합니다.
-- 옛 nft 테이블 `jammy_mss`(5대), `jammy_mss_d1`(main)이 아직 남아 있습니다. 새 테이블과 같은 일을 하므로 정리 대상입니다.
+- 옛 nft 테이블 `jammy_mss`, `jammy_mss_d1`은 12/11에 정리했습니다. WireGuard 설정의 PostUp·PostDown 줄과 `mss-*.nft` 파일도 지웠습니다. 터널 MSS 1240 고정은 이제 host-fw의 `jammy_host_mss`만 합니다.
