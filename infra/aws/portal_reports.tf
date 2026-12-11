@@ -2,17 +2,21 @@
 # 신뢰: 같은 trust anchor(jammy-sites) + 인증서 CN이 역할 키와 같을 때만
 
 variable "b1_ops_prefix" {
-  description = "B1 Airflow 운영 마감 사본 경로 (예: jammy-meter/jammy-a/xxx/). 빈 값이면 시험 경로만"
+  description = "B1 Airflow 운영 마감 사본 경로 (예: jammy-meter/jammy-a/close/). null(기본)이면 시험 경로만, 빈 문자열은 거부"
   type        = string
-  default     = ""
+  default     = null
+  nullable    = true
 
   validation {
-    condition = var.b1_ops_prefix == "" || (
-      startswith(var.b1_ops_prefix, "jammy-meter/jammy-a/") && # archiver-a 쓰기 범위 밖이면 사본이 있을 수 없음
-      endswith(var.b1_ops_prefix, "/") &&
-      !startswith("jammy-meter/jammy-a/recovery-test/mwgl-25/", var.b1_ops_prefix)
+    # null = 아직 값 없음(시험 경로만). Terraform의 ||는 양쪽을 다 계산하므로 null에서 오류가 나지 않게 can/try로 감쌈
+    condition = var.b1_ops_prefix == null || (
+      # jammy-a 아래(archiver-a 쓰기 범위), 한 단계 이상, /로 끝남, 각 구간은 점으로 시작하지 않음(. .. 빈 구간 거부)
+      can(regex("^jammy-meter/jammy-a/([A-Za-z0-9_-][A-Za-z0-9._-]*/)+$", var.b1_ops_prefix)) &&
+      # 시험 경로와 겹치지 않음(상위·같음·하위 모두 거부)
+      try(!startswith("jammy-meter/jammy-a/recovery-test/mwgl-25/", var.b1_ops_prefix) &&
+      !startswith(var.b1_ops_prefix, "jammy-meter/jammy-a/recovery-test/mwgl-25/"), false)
     )
-    error_message = "b1_ops_prefix는 jammy-meter/jammy-a/ 아래(archiver-a 쓰기 범위)여야 하고, /로 끝나야 하며, 시험 경로를 포함하는 상위 경로면 안 된다."
+    error_message = "b1_ops_prefix는 jammy-meter/jammy-a/ 아래 한 단계 이상의 경로로 /로 끝나야 하고(빈 문자열·.·..·빈 구간 불가), 시험 경로(jammy-meter/jammy-a/recovery-test/mwgl-25/)의 상위·하위·같은 경로면 안 된다. 값이 없으면 지정하지 않는다(null)."
   }
 }
 
