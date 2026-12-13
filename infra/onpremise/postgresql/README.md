@@ -108,3 +108,17 @@ A 거점이 통째로 죽었을 때 `scripts/b2-promote.sh`로 db-b2를 주 DB�
 - 기록: `~/dr-evidence/b2-promote/run-날짜.txt`에 단계별 시각, 걸린 시간, B에 없는 데이터 범위(마지막 반영 시각 이후)가 남습니다.
 - lease는 당분간 석현님이 손으로 넘깁니다. lease보다 승격이 늦어도 지시는 SQS에 보관되어 사라지지 않습니다 (#136).
 - A가 돌아오면: A 앱을 켜기 전에 db-main을 db-b2의 복제본으로 다시 만듭니다. 그냥 켜면 db-main이 자기가 주 DB인 줄 알고 쓰기를 받아 주 DB가 두 개가 됩니다.
+
+## A 복귀 (B가 주 DB일 때 A로 되돌리기, 재해복구 2탭 뒤)
+
+`scripts/a-failback.sh`를 WSL에서 실행합니다. 두 단계를 따로 실행합니다.
+
+- `a-failback.sh rejoin [--dry-run]`: A 앱을 0으로 줄이고 db-main·a1·a2를 멈춘 뒤, AWS(repo3)에서 바뀐 부분만 다시 받아(`--delta`) 복제본으로 붙입니다. db-main은 db-b2를, a1·a2는 db-main을 따라갑니다. 이 동안 B는 계속 운영합니다.
+- `a-failback.sh switchover [--dry-run]`: 점검 시간에 실행합니다. B 앱을 0으로 줄이고 db-b2를 정상 종료한 뒤, db-main이 마지막 기록까지 받은 것을 확인하고 승격합니다. db-b2는 다시 db-main의 복제본이 됩니다. 저장이 몇 분 멈춥니다.
+- 사람 승인 3번: `A 붙이기`(rejoin 전), `A로 복귀`(switchover 전), `lease A`(lease 되돌리기 전).
+- 안전장치: rejoin은 db-b2가 주 DB일 때만, switchover는 db-b2가 주 DB이고 db-main이 복제본일 때만 진행합니다.
+- 되돌릴 길: rejoin은 db-main의 옛 데이터 폴더를 `/var/lib/postgresql/main.before-failback-날짜`로 복사해 둡니다. A에만 있던 데이터 범위는 기록에 남습니다.
+- 비밀번호: 화면에 나오지 않습니다. db-a1의 접속 설정 줄을 서버끼리 그대로 옮겨 씁니다.
+- 준비물: db-b2 `pg_hba.conf`에 db-main(10.11.11.1)과 db-a1(10.11.21.1)의 복제 접속 허용 (12/13 추가, 원본 `pg_hba.conf.bak-1213`).
+- 기록: `~/dr-evidence/a-failback/`에 단계별 시각과 걸린 시간이 남습니다.
+- 실제 실행은 재해복구 2탭 시험 때 처음 합니다 (12/13은 미리보기만 확인).
