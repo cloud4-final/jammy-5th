@@ -122,3 +122,25 @@ A 거점이 통째로 죽었을 때 `scripts/b2-promote.sh`로 db-b2를 주 DB�
 - 준비물: db-b2 `pg_hba.conf`에 db-main(10.11.11.1)과 db-a1(10.11.21.1)의 복제 접속 허용 (12/13 추가, 원본 `pg_hba.conf.bak-1213`).
 - 기록: `~/dr-evidence/a-failback/`에 단계별 시각과 걸린 시간이 남습니다.
 - 실제 실행은 재해복구 2탭 시험 때 처음 합니다 (12/13은 미리보기만 확인).
+
+## A 안에서 db-a1 승격 (db-main 장애, 재해복구 5탭 2차)
+
+`scripts/a1-promote.sh`를 WSL에서 실행합니다. 같은 A 거점의 db-a1을 주 DB로 올립니다.
+
+- 사람 승인: `a1로 승격`. db-a2가 db-a1보다 앞서 있으면 `a1 그대로`를 한 번 더 받습니다. db-main에 접속이 안 되면 `막음 확인`을 받습니다.
+- 안전장치: db-main 5432가 살아 있으면 멈춥니다. db-main에 접속되면 PostgreSQL을 멈추고 자동 시작을 끕니다.
+- 앱 설정은 바꾸지 않습니다. 앱 DB 주소가 main·a1·a2 3곳과 `target_session_attrs=read-write`라서 쓰기 되는 db-a1로 스스로 붙습니다 (12/13 확인).
+- db-a2·db-b2는 접속 설정 줄의 host만 db-a1(10.11.21.1)로 바꾸고 다시 읽습니다. 비밀번호는 화면에 나오지 않습니다.
+- 승격 뒤 동기 복제는 꺼진 상태(비동기)로 둡니다. db-a2 하나만 동기로 두면 db-a2가 멈출 때 모든 쓰기가 멈추기 때문입니다.
+- 기록: `~/dr-evidence/a1-promote/`
+
+## db-main 복귀 (db-a1이 주 DB일 때 되돌리기)
+
+`scripts/main-return.sh`를 WSL에서 실행합니다. 두 단계를 따로 실행합니다.
+
+- `main-return.sh rejoin [--dry-run]`: db-main 폴더를 옆에 복사해 둔 뒤, Garage(repo2)에서 바뀐 부분만 다시 받아(`--delta`) db-a1의 복제본으로 붙입니다. 운영은 계속됩니다.
+- `main-return.sh switchover [--dry-run]`: db-a1을 정상 종료하고 db-main이 마지막 기록까지 받은 것을 확인한 뒤 승격합니다. db-a2·db-b2·db-a1이 db-main을 따라가고 동기 복제 `ANY 1 (db_a1, db_a2)`가 돌아옵니다. 쓰기가 30초 안팎 멈춥니다.
+- 사람 승인: `main 붙이기`(rejoin 전), `main으로 복귀`(switchover 전).
+- 앱은 끄지 않습니다. 바뀐 주 DB로 스스로 붙습니다.
+- 기록: `~/dr-evidence/main-return/`
+- 실제 실행은 재해복구 5탭 2차 시험 때 처음 합니다 (12/14은 미리보기만 확인).
