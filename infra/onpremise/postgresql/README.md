@@ -101,12 +101,14 @@
 A 거점이 통째로 죽었을 때 `scripts/b2-promote.sh`로 db-b2를 주 DB로 올립니다. WSL에서 실행합니다. db-b2·cp-b2는 `jammy-b2`를 거쳐 접속하므로 A가 죽어도 들어갈 수 있습니다.
 
 - 미리보기: `scripts/b2-promote.sh --dry-run` (검사만 하고 아무것도 안 바꿈. 평소 연습용)
-- 사람 승인 2번: 승격 전 `B로 승격`, lease 넘기기 전 `lease B`를 직접 입력해야 진행합니다.
-- 순서: 검사 → 승인 → db-b2 승격·쓰기 확인 → AWS(repo3) WAL 검사·새 전체 백업 → dispatcher 켜기, ingest-b·지시 API 다시 시작 → 지시 API 응답 확인 → 승인 → 석현님께 lease 요청 문구 출력
+- 사람 승인 1번: `B로 승격`을 입력하면 끝까지 이어서 진행합니다. 단계가 실패하면 그 자리에서 멈춥니다.
+- 순서: 검사(lease 포함) → 승인 → lease 인수(A→B, epoch +1) → db-b2 승격·쓰기 확인 → AWS(repo3) WAL 검사·새 전체 백업 → dispatcher 켜기, ingest-b·지시 API 다시 시작 → 지시 API 응답 확인
+- lease 인수: `infra/aws/scripts/lease_ctl.py takeover`를 operator 역할(`jammy-operator` 프로필, MFA)로 실행합니다. MFA는 시작할 때 한 번만 묻습니다. 경로가 다르면 `LEASE_CTL`로 지정합니다.
+- lease 만료 후 180초(`MIN_EXPIRED`)가 지나야 인수합니다. A ingest가 만료 후 150초에 수신을 막으므로 그 뒤에 넘깁니다. lease가 이미 B면 인수를 건너뜁니다 (중간에 멈춘 뒤 다시 실행할 때).
 - 안전장치: db-b2에서 db-main 또는 db-a1의 5432에 닿으면 멈춥니다 (주 DB 두 개 방지). B에서 a2로 가는 길은 없어서 a2는 판단에서 뺍니다 (12/12 확인).
 - B 앱은 원래 db-b2(`10.21.22.1`)를 보므로 주소를 바꿀 필요가 없습니다. 평소 꺼 둔 앱은 dispatcher 하나입니다.
 - 기록: `~/dr-evidence/b2-promote/run-날짜.txt`에 단계별 시각, 걸린 시간, B에 없는 데이터 범위(마지막 반영 시각 이후)가 남습니다.
-- lease는 당분간 석현님이 손으로 넘깁니다. lease보다 승격이 늦어도 지시는 SQS에 보관되어 사라지지 않습니다 (#136).
+- lease를 먼저 넘기고 db-b2를 승격합니다. 그 사이 들어온 지시는 SQS에 보관되어 사라지지 않습니다 (#136).
 - A가 돌아오면: A 앱을 켜기 전에 db-main을 db-b2의 복제본으로 다시 만듭니다. 그냥 켜면 db-main이 자기가 주 DB인 줄 알고 쓰기를 받아 주 DB가 두 개가 됩니다.
 
 ## A 복귀 (B가 주 DB일 때 A로 되돌리기, 재해복구 2탭 뒤)
