@@ -1,4 +1,4 @@
-# 명령 라우터 실패 분류 시험 (#111): python3 -m unittest infra/aws/tests/test_command_router.py
+# 명령 라우터 시험 (#111 실패 분류, #135 lease 주인별 대상): python3 -m unittest infra/aws/tests/test_command_router.py
 import json, os, socket, sys, threading, time, types, unittest, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -7,6 +7,7 @@ os.environ.update(TARGET_URL="http://127.0.0.1:1/v1/instructions", QUEUE_URL="q"
                   CONNECT_TIMEOUT="1", FORWARD_TIMEOUT="3")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "files"))
 import command_router as cr
+READ_LEASE = cr.read_lease  # 원본 보관 (가짜로 바꾸기 전)
 
 SIG = {"X-Jammy-Key-Id": "k", "X-Jammy-Timestamp": "1", "X-Jammy-Signature": "s"}
 
@@ -62,7 +63,7 @@ def blackhole_url():
     return f"http://127.0.0.1:{port}/v1/instructions", [s] + fillers
 
 
-class RouterTest(unittest.TestCase):
+class RouterBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cr.read_lease = lambda: ("A", 7, int(time.time()) + 60)
@@ -86,6 +87,8 @@ class RouterTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read()), time.time() - t
 
+
+class RouterTest(RouterBase):
     def test_1_refused_goes_next(self):
         srv, ok, hits = fake_api(200)
         cr.TARGETS = [refused_url(), ok]
@@ -156,6 +159,68 @@ class RouterTest(unittest.TestCase):
         code, body, _ = self.post("t6")
         self.assertEqual((code, body["result"]), (202, "queued"))
         self.assertIn("all connect failed", body["reason"])
+
+
+class HolderRouteTest(RouterBase):
+    # lease 주인별 대상 (#135): A는 A 목록만, B는 B 목록만, B 목록이 비면 보관
+    def setUp(self):
+        super().setUp()
+        self.a, a_url, self.a_hits = fake_api(200)
+        self.b, b_url, self.b_hits = fake_api(200)
+        cr.TARGETS, cr.TARGETS_B = [a_url], [b_url]
+
+    def tearDown(self):
+        cr.read_lease = lambda: ("A", 7, int(time.time()) + 60)  # 다른 시험 기본값 복구
+
+    def lease(self, holder, ttl):
+        cr.read_lease = lambda: (holder, 9, int(time.time()) + ttl)
+
+    def test_holder_a_goes_a_only(self):
+        self.lease("A", 60)
+        code, body, _ = self.post("h-a")
+        self.assertEqual((code, body["result"]), (200, "forwarded"))
+        self.assertEqual((len(self.a_hits), len(self.b_hits)), (1, 0))
+
+    def test_holder_b_goes_b_only(self):
+        self.lease("B", 60)
+        code, body, _ = self.post("h-b")
+        self.assertEqual((code, body["result"]), (200, "forwarded"))
+        self.assertEqual((len(self.a_hits), len(self.b_hits)), (0, 1))
+        self.assertEqual(self.queued, [])
+
+    def test_holder_b_no_target_queued(self):
+        self.lease("B", 60)
+        cr.TARGETS_B = []
+        code, body, _ = self.post("h-b-empty")
+        self.assertEqual((code, body["result"], body["reason"]), (202, "queued", "holder=B, no target"))
+        self.assertEqual((len(self.a_hits), len(self.b_hits)), (0, 0))  # A로 새지 않음
+        self.assertEqual(self.queued, ["h-b-empty"])
+
+    def test_lease_expired_queued(self):
+        for holder in ("A", "B"):
+            self.queued.clear()
+            self.lease(holder, -1)
+            code, body, _ = self.post(f"h-exp-{holder}")
+            self.assertEqual((code, body["reason"]), (202, "lease expired"))
+            self.assertEqual(self.queued, [f"h-exp-{holder}"])
+        self.assertEqual((len(self.a_hits), len(self.b_hits)), (0, 0))
+
+    def test_unknown_holder_queued(self):
+        self.lease("C", 60)
+        code, body, _ = self.post("h-c")
+        self.assertEqual((code, body["reason"]), (202, "holder=C"))
+        self.assertEqual((len(self.a_hits), len(self.b_hits)), (0, 0))
+
+    def test_consistent_read(self):
+        # 인수 직후 옛 주인을 읽지 않도록 강한 일관성 읽기
+        calls = []
+        cr.ddb = types.SimpleNamespace(get_item=lambda **k: calls.append(k) or {"Item": {}})
+        READ_LEASE()
+        self.assertIs(calls[0].get("ConsistentRead"), True)
+
+    def test_code_fits_ssm(self):
+        # SSM Advanced 파라미터 한도 8KB
+        self.assertLessEqual(os.path.getsize(cr.__file__), 8192)
 
 
 if __name__ == "__main__":

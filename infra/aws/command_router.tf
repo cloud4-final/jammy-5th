@@ -11,6 +11,13 @@ variable "instruction_api_urls" {
   ]
 }
 
+# B 지시 API (#135): lease 주인이 B일 때만 사용, A 목록과 섞지 않음
+# cp-b2 jammy-platform-instruction-api NodePort 30080. 빈 목록이면 B 주인일 때 SQS 보관
+variable "instruction_api_urls_b" {
+  type    = list(string)
+  default = ["http://10.21.20.1:30080/v1/instructions"]
+}
+
 variable "epoch_header" {
   type    = string
   default = "X-Jammy-Lease-Epoch"
@@ -33,8 +40,8 @@ resource "aws_ssm_parameter" "router_env" {
     "AWS_REGION=ap-northeast-2",
     "LEASE_TABLE=${aws_dynamodb_table.lease.name}",
     "LEASE_ID=db-primary",
-    "FORWARD_HOLDER=A",
     "TARGET_URL=${join(",", var.instruction_api_urls)}",
+    "TARGET_URL_B=${join(",", var.instruction_api_urls_b)}",
     "EPOCH_HEADER=${var.epoch_header}",
     "QUEUE_URL=${aws_sqs_queue.commands.url}",
     "CONNECT_TIMEOUT=1", # 연결 단계: 거부·초과면 다음 노드
