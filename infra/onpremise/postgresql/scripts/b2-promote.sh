@@ -14,7 +14,7 @@ B_API=http://10.21.20.1:30080/v1/instructions
 NS=jammy
 LOG_DIR=${LOG_DIR:-$HOME/dr-evidence/b2-promote}
 mkdir -p "$LOG_DIR"
-LOG="$LOG_DIR/run-$(date +%Y%m%d-%H%M%S)$([ $DRY = 1 ] && echo -dry).txt"
+LOG="$LOG_DIR/run-$(date +%Y%m%d-%H%M%S)$([ $DRY = 1 ] && echo -dry || true).txt"
 exec > >(tee -a "$LOG") 2>&1
 
 T0=$(date +%s)
