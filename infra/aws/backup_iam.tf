@@ -42,7 +42,7 @@ data "aws_iam_policy_document" "etcd_a" {
     actions   = ["s3:ListBucket"]
     resources = [aws_s3_bucket.this["backup"].arn]
     condition {
-      test     = "StringLike"
+      test     = "StringLikeIfExists"
       variable = "s3:prefix"
       values   = ["etcd/a/", "etcd/a/*"]
     }
