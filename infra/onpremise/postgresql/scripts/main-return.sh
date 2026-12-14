@@ -17,7 +17,7 @@ AUTO=$PGDATA/postgresql.auto.conf
 BIN=/usr/lib/postgresql/17/bin
 STATE=${LOG_DIR:-$HOME/dr-evidence/main-return}
 mkdir -p "$STATE"
-LOG="$STATE/$MODE-$(date +%Y%m%d-%H%M%S)$([ $DRY = 1 ] && echo -dry).txt"
+LOG="$STATE/$MODE-$(date +%Y%m%d-%H%M%S)$([ $DRY = 1 ] && echo -dry || true).txt"
 exec > >(tee -a "$LOG") 2>&1
 
 T0=$(date +%s)
