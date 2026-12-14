@@ -3,7 +3,9 @@
 # WSL에서 실행. 두 단계로 나눠서 따로 실행함
 #   a-failback.sh rejoin     [--dry-run]  1단계: A를 조용히 시키고, A DB 3대를 B 뒤에 붙임 (B는 계속 운영)
 #   a-failback.sh switchover [--dry-run]  2단계: 점검 시간에 주 DB를 db-main으로 되돌림 (몇 분 저장 멈춤)
-# 사람 승인: rejoin 전 "A 붙이기", switchover 전 "A로 복귀", lease 전 "lease A"
+# 사람 승인: rejoin 전 "A 붙이기", switchover 전 "A로 복귀" (승인 뒤 lease A 전환까지 이어서 진행, 단계 실패 시 멈춤)
+# switchover 순서: A 복제 확인 → lease A → B 앱 0 → db-b2 종료 → 위치 비교 → db-main 승격 → A 앱 기동 → db-b2 재연결
+# lease A부터 db-main 승격까지 A dispatcher·processor는 0개 유지 (A DB가 아직 복제본이라 저장 실패 방지)
 # DB 비밀번호는 화면에 안 나옴: db-a1의 접속 설정 줄을 서버끼리 그대로 옮겨 씀
 set -euo pipefail
 
@@ -16,6 +18,8 @@ PGDATA=/var/lib/postgresql/17/main
 AUTO=$PGDATA/postgresql.auto.conf
 BIN=/usr/lib/postgresql/17/bin
 STATE=${LOG_DIR:-$HOME/dr-evidence/a-failback}
+LEASE_CTL=${LEASE_CTL:-$HOME/jammy-5th/infra/aws/scripts/lease_ctl.py}
+MAX_LAG=${MAX_LAG:-16777216}   # db-main이 db-b2보다 이만큼(바이트) 이상 뒤처지면 복귀 안 함
 mkdir -p "$STATE"
 LOG="$STATE/$MODE-$(date +%Y%m%d-%H%M%S)$([ $DRY = 1 ] && echo -dry || true).txt"
 exec > >(tee -a "$LOG") 2>&1
@@ -30,7 +34,39 @@ pq() { "${SSH[@]}" "$1" 'cd /tmp && sudo -n runuser -u postgres -- psql -X -At -
 rs() { local h=$1; shift; "${SSH[@]}" "$h" "cd /tmp && $*"; }
 ka() { "${SSH[@]}" cp-a1 sudo -n k3s kubectl -n jammy "$@" </dev/null; }
 kb() { "${SSH[@]}" cp-b2 sudo -n k3s kubectl -n jammy "$@" </dev/null; }
-approve() { read -r -p "계속하려면 \"$1\" 이라고 입력: " ans </dev/tty; [ "$ans" = "$1" ] || die "입력이 달라서 멈춤"; }
+trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$1"; }
+approve() { read -r -p "계속하려면 \"$1\" 이라고 입력: " ans </dev/tty; [ "$(trim "$ans")" = "$1" ] || die "입력이 달라서 멈춤"; }
+# 지정한 클러스터(ka/kb)에서 이름이 맞는 Pod가 0개가 될 때까지 최대 2분 기다림
+wait_zero() { # ka|kb, Pod 이름 정규식, 설명
+  local pods left=x
+  for i in $(seq 1 24); do
+    pods=$($1 get pods --no-headers) || die "$3 Pod 목록 조회 실패"
+    left=$(grep -cE "^($2)" <<<"$pods" || true)
+    [ "$left" = 0 ] && return 0; sleep 5
+  done
+  die "$3 Pod가 아직 ${left}개 남음"
+}
+A_CORE='jammy-platform-(dispatcher|processor|ingest|instruction-api)'
+B_CORE='jammy-platform-(dispatcher|processor|archiver-b|ingest-b|instruction-api)'
+lease() { python3 "$LEASE_CTL" "$@"; }
+# operator 역할 임시 자격 증명을 한 번만 받아 둠 (MFA 한 번). 화면·기록에 출력하지 않음
+lease_login() {
+  [ -n "${AWS_SESSION_TOKEN:-}" ] && return 0
+  local env
+  env=$(python3 -c 'import boto3
+c = boto3.Session(profile_name="jammy-operator").get_credentials().get_frozen_credentials()
+print(f"export AWS_ACCESS_KEY_ID={c.access_key} AWS_SECRET_ACCESS_KEY={c.secret_key} AWS_SESSION_TOKEN={c.token}")') || return 1
+  eval "$env"
+}
+# lease show 결과에서 holder, epoch, 만료 후 지난 초(유효하면 음수)를 읽음
+lease_state() {
+  local out; out=$(lease show) || return 1
+  L_HOLDER=$(sed -n 's/^holder=\([AB]\) .*/\1/p' <<<"$out")
+  L_EPOCH=$(sed -n 's/^holder=[AB] epoch=\([0-9]*\) .*/\1/p' <<<"$out")
+  if grep -q '만료 (' <<<"$out"; then L_PAST=$(sed -n 's/.*만료 (\([0-9]*\)초 지남).*/\1/p' <<<"$out")
+  else L_PAST=-$(sed -n 's/.*남은 \([0-9]*\)초.*/\1/p' <<<"$out"); fi
+  [ -n "$L_HOLDER" ] && [ -n "$L_EPOCH" ] && [ -n "$L_PAST" ]
+}
 pg_on() { rs "$1" "sudo -n systemctl is-active -q postgresql@17-main" && echo 켜짐 || echo 꺼짐; }
 # db-a1의 primary_conninfo 줄(비밀번호 포함)을 받아 주소·이름만 바꿔 대상 서버 auto.conf에 씀. 화면에는 안 나옴
 put_conninfo() { # 대상, 새 host, application_name, slot, 원본 파일
@@ -78,12 +114,7 @@ if [ "$MODE" = rejoin ]; then
   [ -s "$STATE/a-replicas.txt" ] || ka get deploy --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/a-replicas.txt"
   echo "A 앱 원래 개수 보관: $STATE/a-replicas.txt"
   ka scale deploy --all --replicas=0 >/dev/null || die "A 앱 0으로 줄이기 실패 (cp-a1 접속 확인)"
-  for i in $(seq 1 24); do
-    pods=$(ka get pods --no-headers) || die "A Pod 목록 조회 실패 (cp-a1 접속 확인)"
-    left=$(grep -cE '^jammy-platform-(dispatcher|processor|ingest|instruction-api)' <<<"$pods" || true)
-    [ "$left" = 0 ] && break; sleep 5
-  done
-  [ "$left" = 0 ] || die "A 앱 Pod가 아직 ${left}개 남음. A DB를 멈추기 전에 확인 필요"
+  wait_zero ka "$A_CORE" "A 앱(A DB를 멈추기 전에 확인 필요)"
   echo "A 앱 모두 0 (dispatcher·processor·ingest·지시 API Pod 0개 확인)"
   for h in "${A_DBS[@]}"; do rs $h "sudo -n systemctl stop postgresql@17-main" && echo "$h PostgreSQL 멈춤"; done
 
@@ -125,66 +156,98 @@ fi
 # ---------- switchover ----------
 mainrole=$(pq db-main "select pg_is_in_recovery()" 2>/dev/null || echo 접속안됨)
 echo "db-main 역할: $mainrole (t=복제본이어야 함)"
-echo "db-b2가 보내는 곳: $(pq db-b2 "select coalesce(string_agg(application_name||' '||state,', '),'없음') from pg_stat_replication" 2>/dev/null || echo -)"
+REP=$(pq db-b2 "select coalesce(max(state||' '||pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)::bigint),'없음') from pg_stat_replication where application_name='db_main'" 2>/dev/null || echo 접속안됨)
+echo "db-main 복제 상태(상태 뒤처진바이트): $REP"
+if pods=$(ka get pods --no-headers 2>/dev/null); then apods=$(grep -cE "^($A_CORE)" <<<"$pods" || true); else apods=조회실패; fi
+echo "A dispatcher·processor·ingest·지시 API Pod: ${apods}개 (0이어야 함)"
+[ -f "$LEASE_CTL" ] || die "lease_ctl.py 없음: $LEASE_CTL (LEASE_CTL로 경로 지정)"
+if lease_login && lease_state; then
+  echo "lease: holder=$L_HOLDER epoch=$L_EPOCH 만료 후 ${L_PAST}초 (음수=유효)"
+else
+  [ $DRY = 1 ] && { echo "lease 조회 실패 (operator 역할 로그인 확인 필요)"; L_HOLDER=?; L_EPOCH=?; } || die "operator 역할 로그인 또는 lease 조회 실패"
+fi
 if [ $DRY = 1 ]; then
   step "1~8 (미리보기)"
-  plan "승인 'A로 복귀'"
-  plan "B 앱(${B_APPS[*]}) 개수 보관 후 0으로"
+  plan "승인 'A로 복귀' 1번, 이후 자동 진행 (단계 실패 시 멈춤)"
+  plan "lease 전환: holder B→A, epoch $L_EPOCH→+1 (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
+  plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인"
   plan "db-b2 정상 종료, db-main이 마지막 기록까지 받았는지 확인"
   plan "db-main 승격"
-  plan "db-b2를 db-main 복제본으로 다시 켜기 (슬롯 db_b2)"
-  plan "동기 복제(a1·a2) 확인, A 앱 원래 개수로, B는 dispatcher·processor·archiver-b 0·나머지 원래대로"
-  plan "새 전체 백업 시작, 승인 'lease A' → 석현님께 보낼 문구"
+  plan "A 앱 원래 개수로, A dispatcher의 lease 갱신과 jammy-a fence 해제 확인"
+  plan "db-b2를 db-main 복제본으로 다시 켜기 (슬롯 db_b2), db-b2에 남은 슬롯 db_main 삭제, B는 dispatcher·processor·archiver-b 0·나머지 원래대로"
+  plan "site_lease_state jammy-b 행 holder=false 정리, 새 전체 백업 시작"
   echo; echo "미리보기 끝. 바뀐 것 없음. 기록: $LOG"; exit 0
 fi
 [ "$b2role" = f ] && [ "$mainrole" = t ] || die "db-b2가 주 DB이고 db-main이 복제본인 상태여야 함 (rejoin 먼저)"
 [ -s "$STATE/a-replicas.txt" ] || die "A 앱 원래 개수 파일이 없음 ($STATE/a-replicas.txt)"
+[ "$apods" = 0 ] || die "A 앱 Pod가 ${apods}개 켜져 있음. lease A 전에 0개여야 함"
+read -r rstate rlag <<<"$REP"
+[ "$rstate" = streaming ] && [ "${rlag:-x}" -lt "$MAX_LAG" ] 2>/dev/null || die "db-main이 db-b2를 따라오지 못함 ($REP)"
+[ "$L_HOLDER" = A ] && echo "lease 이미 A (이전 실행에서 전환됨). 전환 단계는 건너뜀"
 step "1 사람 승인"; approve "A로 복귀"
 
-step "2 B 쓰기 멈춤"
-[ -s "$STATE/b-replicas.txt" ] || kb get deploy "${B_APPS[@]}" --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/b-replicas.txt"
-kb scale deploy "${B_APPS[@]}" --replicas=0 >/dev/null && echo "B 앱 0"
-sleep 15
+step "2 lease A 전환"
+if [ "$L_HOLDER" = B ]; then
+  lease_state && [ "$L_HOLDER" = B ] || die "승인 사이 lease가 바뀜: holder=$L_HOLDER (아무것도 안 바뀜)"
+  lease switch --holder B --to A --epoch "$L_EPOCH" --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" || die "lease 전환 거절 (아무것도 안 바뀜)"
+  lease_state && [ "$L_HOLDER" = A ] || die "전환 뒤에도 lease가 A가 아님"
+fi
+echo "lease: holder=A epoch=$L_EPOCH (A dispatcher·processor는 db-main 승격 전까지 0개)"
+for i in $(seq 1 6); do
+  fz=$(pq db-b2 "select coalesce((select fenced::text from jammy.site_lease_state where site_id='jammy-b'),'-')" 2>/dev/null || echo -)
+  [ "$fz" = true ] && break; sleep 5
+done
+echo "B fence: $fz (true면 B 쓰기 멈춤 확인, 아니어도 다음 단계에서 B 앱을 0으로 줄임)"
 
-step "3 db-b2 정상 종료, db-main 따라왔는지 확인"
+step "3 B 앱 0"
+[ -s "$STATE/b-replicas.txt" ] || kb get deploy "${B_APPS[@]}" --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/b-replicas.txt"
+kb scale deploy "${B_APPS[@]}" --replicas=0 >/dev/null || die "B 앱 0으로 줄이기 실패 (cp-b2 접속 확인). lease는 A, A 앱은 0이라 새 지시는 SQS에서 대기"
+wait_zero kb "$B_CORE" "B 앱"
+echo "B 앱 모두 0 (Pod 0개 확인)"
+
+step "4 db-b2 정상 종료, db-main 따라왔는지 확인"
 rs db-b2 "sudo -n systemctl stop postgresql@17-main" && echo "db-b2 멈춤"
 END=$(rs db-b2 "sudo -n $BIN/pg_controldata $PGDATA | awk -F': *' '/Latest checkpoint location/{print \$2}'")
 echo "db-b2 마지막 기록 위치: $END"
 ok=f; for i in $(seq 1 12); do
   ok=$(pq db-main "select pg_last_wal_receive_lsn() > '$END'::pg_lsn"); [ "$ok" = t ] && break; sleep 5
 done
-[ "$ok" = t ] || die "db-main이 db-b2 마지막 기록을 못 받음. 되돌리기: db-b2를 다시 켜고(systemctl start) B 앱 개수 복구"
+[ "$ok" = t ] || die "db-main이 db-b2 마지막 기록을 못 받음. 되돌리기: db-b2를 다시 켜고 B 앱 개수 복구, lease는 석현님과 B로 되돌림"
 echo "db-main이 끝까지 받음"
 
-step "4 db-main 승격"
+step "5 db-main 승격"
 [ "$(pq db-main "select pg_promote(true, 60)")" = t ] || die "승격 실패"
 [ "$(pq db-main "select pg_is_in_recovery()")" = f ] || die "승격 뒤에도 복제본 상태"
-echo "db-main 이제 주 DB (쓰기 시험은 동기 복제 때문에 하지 않음, 6단계에서 복제본 확인)"
+echo "db-main 이제 주 DB"
 
-step "5 db-b2를 db-main 뒤에 붙이기"
+step "6 A 앱 기동"
+while read -r n r; do ka scale deploy "$n" --replicas="$r" >/dev/null || die "A 앱 $n 켜기 실패"; done < "$STATE/a-replicas.txt"
+echo "A 앱 원래 개수로"
+ok=f; for i in $(seq 1 24); do
+  lease_state && [ "$L_HOLDER" = A ] && [ "$L_PAST" -lt 0 ] \
+    && [ "$(pq db-main "select coalesce((select fenced::text from jammy.site_lease_state where site_id='jammy-a'),'-')")" = false ] && { ok=t; break; }
+  sleep 5
+done
+[ "$ok" = t ] && echo "A dispatcher lease 갱신 중, jammy-a fence 해제 (epoch $L_EPOCH)" || echo "경고: 2분 안에 A lease 갱신·fence 해제 확인 안 됨. dispatcher 로그 확인 필요"
+
+step "7 db-b2를 db-main 뒤에 붙이기, B 앱 정리"
 pq db-main "select pg_create_physical_replication_slot('db_b2') where not exists (select 1 from pg_replication_slots where slot_name='db_b2')" >/dev/null
 put_conninfo db-b2 10.11.11.1 db_b2 db_b2 "$AUTO"
 rs db-b2 "sudo -n -u postgres touch $PGDATA/standby.signal && sudo -n systemctl start postgresql@17-main"
 wait_stream db-b2 120 && echo "db-b2: db-main에서 복제 받는 중" || echo "경고: db-b2 안 붙음. 'pgbackrest --delta --type=standby restore'로 다시 만들어야 할 수 있음"
-
-step "6 동기 복제, 앱"
+pq db-b2 "select pg_drop_replication_slot('db_main') from pg_replication_slots where slot_name='db_main' and not active" >/dev/null 2>&1 \
+  && echo "db-b2 남은 슬롯: $(pq db-b2 "select coalesce(string_agg(slot_name,','),'없음') from pg_replication_slots")" \
+  || echo "경고: db-b2 슬롯 db_main 삭제 실패, 따로 확인 필요 (남겨 두면 WAL이 쌓임)"
 echo "동기 설정: $(pq db-main 'show synchronous_standby_names')"
 echo "복제본: $(pq db-main "select string_agg(application_name||' '||state||' '||sync_state,', ' order by 1) from pg_stat_replication")"
-while read -r n r; do ka scale deploy "$n" --replicas="$r" >/dev/null; done < "$STATE/a-replicas.txt" && echo "A 앱 원래 개수로"
-while read -r n r; do [[ " $B_OFF " == *" $n "* ]] && r=0; kb scale deploy "$n" --replicas="$r" >/dev/null; done < "$STATE/b-replicas.txt" && echo "B 앱: dispatcher·processor·archiver-b 0, 나머지 원래대로"
+while read -r n r; do [[ " $B_OFF " == *" $n "* ]] && r=0; kb scale deploy "$n" --replicas="$r" >/dev/null || echo "경고: B 앱 $n 개수 복구 실패"; done < "$STATE/b-replicas.txt"
+echo "B 앱: dispatcher·processor·archiver-b 0, 나머지 원래대로"
+n=$(pq db-main "with u as (update jammy.site_lease_state set holder=false, fenced=true where site_id='jammy-b' and holder returning 1) select count(*) from u") || n=실패
+echo "site_lease_state jammy-b 정리(holder=false): ${n}행"
+echo "site_lease_state: $(pq db-main "select string_agg(site_id||' holder='||holder||' epoch='||epoch||' fenced='||fenced,', ' order by 1) from jammy.site_lease_state")"
 
-step "7 백업"
+step "8 백업, 기록"
 rs db-main "sudo -n systemctl start --no-block pgbackrest-backup@full.service" && echo "새 전체 백업 시작 (repo2·repo3)"
-
-step "8 사람 승인 (lease)"
-approve "lease A"
-cat <<MSG
-
------ 석현님께 보낼 문구 (Slack) -----
-지금: A 복귀 완료. db-main 다시 주 DB($(ts) KST), A 앱 원래대로, B dispatcher 0
-요청: lease db-primary 주인을 A로 넘겨 주세요
-결정: B는 다시 복제본(db-b2), 다음 백업부터 repo2·repo3 정상
---------------------------------------
-MSG
+echo "확인 남음: 첫 신규 지시 ACK (commands acked), A 큐 해소, 백업 완료, B 체류 계량 재주입 후 누락·중복 0"
 echo "전체 걸린 시간: $(( $(date +%s) - T0 ))초, 기록: $LOG"
 mv "$STATE/a-replicas.txt" "$STATE/a-replicas.done-$(date +%m%d-%H%M).txt"; mv "$STATE/b-replicas.txt" "$STATE/b-replicas.done-$(date +%m%d-%H%M).txt"
