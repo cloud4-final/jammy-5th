@@ -44,7 +44,7 @@ data "aws_iam_policy_document" "etcd_a" {
     condition {
       test     = "StringLikeIfExists"
       variable = "s3:prefix"
-      values   = ["etcd/a/", "etcd/a/*"]
+      values   = ["etcd/a", "etcd/a/", "etcd/a/*"]
     }
   }
   statement {
