@@ -57,4 +57,15 @@ resource "aws_s3_bucket_lifecycle_configuration" "backup" {
     expiration { expired_object_delete_marker = true }     # 남은 삭제 표시 정리
     abort_incomplete_multipart_upload { days_after_initiation = 7 }
   }
+
+  # etcd 스냅샷 (A 거점). 스냅샷은 30일 뒤 만료
+  rule {
+    id     = "etcd-a-retention"
+    status = "Enabled"
+    filter { prefix = "etcd/a/" }
+
+    expiration { days = 30 }
+    noncurrent_version_expiration { noncurrent_days = 7 }
+    abort_incomplete_multipart_upload { days_after_initiation = 7 }
+  }
 }
