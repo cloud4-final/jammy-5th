@@ -10,7 +10,8 @@ set -euo pipefail
 MODE=${1:-}; DRY=0; [ "${2:-}" = "--dry-run" ] && DRY=1
 case "$MODE" in rejoin|switchover) ;; *) echo "사용: $0 rejoin|switchover [--dry-run]"; exit 2;; esac
 A_DBS=(db-main db-a1 db-a2)
-B_APPS=(jammy-platform-dispatcher jammy-platform-ingest-b jammy-platform-instruction-api)
+B_APPS=(jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b jammy-platform-ingest-b jammy-platform-instruction-api)
+B_OFF="jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b"   # 복귀 뒤 0으로 두는 B 앱
 PGDATA=/var/lib/postgresql/17/main
 AUTO=$PGDATA/postgresql.auto.conf
 BIN=/usr/lib/postgresql/17/bin
@@ -76,7 +77,14 @@ if [ "$MODE" = rejoin ]; then
   step "2 A 조용히 시키기"
   [ -s "$STATE/a-replicas.txt" ] || ka get deploy --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/a-replicas.txt"
   echo "A 앱 원래 개수 보관: $STATE/a-replicas.txt"
-  ka scale deploy --all --replicas=0 >/dev/null && echo "A 앱 모두 0"
+  ka scale deploy --all --replicas=0 >/dev/null || die "A 앱 0으로 줄이기 실패 (cp-a1 접속 확인)"
+  for i in $(seq 1 24); do
+    pods=$(ka get pods --no-headers) || die "A Pod 목록 조회 실패 (cp-a1 접속 확인)"
+    left=$(grep -cE '^jammy-platform-(dispatcher|processor|ingest|instruction-api)' <<<"$pods" || true)
+    [ "$left" = 0 ] && break; sleep 5
+  done
+  [ "$left" = 0 ] || die "A 앱 Pod가 아직 ${left}개 남음. A DB를 멈추기 전에 확인 필요"
+  echo "A 앱 모두 0 (dispatcher·processor·ingest·지시 API Pod 0개 확인)"
   for h in "${A_DBS[@]}"; do rs $h "sudo -n systemctl stop postgresql@17-main" && echo "$h PostgreSQL 멈춤"; done
 
   step "3 기록과 보관"
@@ -125,7 +133,7 @@ if [ $DRY = 1 ]; then
   plan "db-b2 정상 종료, db-main이 마지막 기록까지 받았는지 확인"
   plan "db-main 승격"
   plan "db-b2를 db-main 복제본으로 다시 켜기 (슬롯 db_b2)"
-  plan "동기 복제(a1·a2) 확인, A 앱 원래 개수로, B는 dispatcher 0·나머지 원래대로"
+  plan "동기 복제(a1·a2) 확인, A 앱 원래 개수로, B는 dispatcher·processor·archiver-b 0·나머지 원래대로"
   plan "새 전체 백업 시작, 승인 'lease A' → 석현님께 보낼 문구"
   echo; echo "미리보기 끝. 바뀐 것 없음. 기록: $LOG"; exit 0
 fi
@@ -163,7 +171,7 @@ step "6 동기 복제, 앱"
 echo "동기 설정: $(pq db-main 'show synchronous_standby_names')"
 echo "복제본: $(pq db-main "select string_agg(application_name||' '||state||' '||sync_state,', ' order by 1) from pg_stat_replication")"
 while read -r n r; do ka scale deploy "$n" --replicas="$r" >/dev/null; done < "$STATE/a-replicas.txt" && echo "A 앱 원래 개수로"
-while read -r n r; do [ "$n" = jammy-platform-dispatcher ] && r=0; kb scale deploy "$n" --replicas="$r" >/dev/null; done < "$STATE/b-replicas.txt" && echo "B 앱: dispatcher 0, 나머지 원래대로"
+while read -r n r; do [[ " $B_OFF " == *" $n "* ]] && r=0; kb scale deploy "$n" --replicas="$r" >/dev/null; done < "$STATE/b-replicas.txt" && echo "B 앱: dispatcher·processor·archiver-b 0, 나머지 원래대로"
 
 step "7 백업"
 rs db-main "sudo -n systemctl start --no-block pgbackrest-backup@full.service" && echo "새 전체 백업 시작 (repo2·repo3)"
