@@ -89,7 +89,7 @@ if [ $DRY = 1 ]; then
   plan "lease 인수: holder A→B, epoch $L_EPOCH→$((L_EPOCH + 1)) (operator MFA)"
   plan "db-b2 승격(pg_promote), 쓰기 확인, 복제 설정 지우기"
   plan "AWS로 WAL 보내기 검사(pgbackrest check), 새 전체 백업 시작"
-  plan "dispatcher 0→1, ingest-b·instruction-api 다시 시작, 준비될 때까지 기다림"
+  plan "dispatcher·processor·archiver-b 0→1, ingest-b·instruction-api 다시 시작, 준비될 때까지 기다림"
   plan "지시 API 응답 확인 ($B_API, 서명 없이 401이면 정상)"
   echo; echo "미리보기 끝. 바뀐 것 없음. 기록: $LOG"; exit 0
 fi
@@ -125,9 +125,10 @@ fi
 "${SSH[@]}" db-b2 'sudo -n systemctl start --no-block pgbackrest-backup@full.service' && echo "새 전체 백업 시작 (뒤에서 진행)"
 
 step "5 B 앱"
-kc scale deploy/jammy-platform-dispatcher --replicas=1
+# 평소 0인 앱: dispatcher(발송), processor(계량 처리, raw-b → DB), archiver-b(Garage 보관)
+kc scale deploy/jammy-platform-dispatcher deploy/jammy-platform-processor deploy/jammy-platform-archiver-b --replicas=1
 kc rollout restart deploy/jammy-platform-ingest-b deploy/jammy-platform-instruction-api
-for d in jammy-platform-dispatcher jammy-platform-ingest-b jammy-platform-instruction-api; do
+for d in jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b jammy-platform-ingest-b jammy-platform-instruction-api; do
   kc rollout status deploy/$d --timeout=180s || die "$d 준비 안 됨"
 done
 
