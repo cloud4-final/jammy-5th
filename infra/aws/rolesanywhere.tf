@@ -101,9 +101,13 @@ resource "aws_iam_role" "archiver" {
 }
 
 resource "aws_rolesanywhere_profile" "sites" {
-  name             = "jammy-sites"
-  enabled          = true
-  role_arns        = concat([for r in aws_iam_role.site : r.arn], [for r in aws_iam_role.archiver : r.arn])
+  name    = "jammy-sites"
+  enabled = true
+  role_arns = concat(
+    [for r in aws_iam_role.site : r.arn],
+    [for r in aws_iam_role.archiver : r.arn],
+    [for r in aws_iam_role.data_role : r.arn], # #131
+  )
   duration_seconds = 3600
   tags             = { Component = "lease" }
 }
