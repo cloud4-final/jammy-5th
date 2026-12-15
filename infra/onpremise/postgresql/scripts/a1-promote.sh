@@ -47,6 +47,10 @@ else
 fi
 [ "$(pq db-a1 "select pg_is_in_recovery()")" = t ] || die "db-a1이 복제본이 아님 (이미 주 DB?)"
 echo "db-a1 역할: 복제본"
+# 승격 뒤 앱이 붙으려면 db-a1 접속 허용 목록에 앱 쓰기 계정 줄이 있어야 함 (12/15 누락으로 9분 저장 멈춤)
+HBA_APP=$(pq db-a1 "select count(*) from pg_hba_file_rules where error is null and 'jammy_writer'=any(user_name) and 'jammy'=any(database) and type like 'host%'")
+[ "${HBA_APP:-0}" -gt 0 ] || die "db-a1 pg_hba에 앱 쓰기 계정(jammy_writer) 허용 줄이 없음. 승격하면 앱이 못 붙음"
+echo "db-a1 앱 허용 줄: ${HBA_APP}개"
 for i in $(seq 1 12); do
   [ "$(pq db-a1 "select pg_last_wal_receive_lsn() is null or pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn()")" = t ] && break
   echo "db-a1이 받은 WAL을 아직 반영 중, 5초 기다림"; sleep 5
