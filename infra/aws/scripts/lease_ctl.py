@@ -10,7 +10,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 TTL = 15       # 갱신 5초 × 3번
-MARGIN = 5     # 시계 차이 여유
+TAKEOVER_AFTER = 180   # 만료 후 이만큼 지나야 인수 (A ingest 차단 만료 후 150초보다 뒤, 03:00 정기 단절 30~90초 중 인수 방지)
 
 TABLE = "jammy-lease"
 LEASE_ID = "db-primary"
@@ -100,8 +100,8 @@ def cmd_takeover(t, args):
                 "SET #h=:new, #e=#e+:one, #x=:x, #u=:u, #r=:r",
                 "#e=:e AND #h<>:new AND #x<:limit",           # 만료 + 내가 본 epoch 그대로일 때만
                 {":new": args.to, ":one": 1, ":x": now + TTL, ":u": who(), ":r": args.reason,
-                 ":e": args.epoch, ":limit": now - MARGIN},
-                "아직 만료 전이거나 epoch가 바뀜")
+                 ":e": args.epoch, ":limit": now - TAKEOVER_AFTER},
+                f"만료 후 {TAKEOVER_AFTER}초가 안 지났거나 epoch가 바뀜")
 
 
 def cmd_switch(t, args):
@@ -128,7 +128,7 @@ def main():
     s.add_argument("--holder", choices=["A", "B"], required=True)
     s.add_argument("--epoch", type=int, required=True)
 
-    s = sub.add_parser("takeover", help="인수 (만료 후)")
+    s = sub.add_parser("takeover", help=f"인수 (만료 후 {TAKEOVER_AFTER}초부터)")
     s.add_argument("--to", choices=["A", "B"], required=True)
     s.add_argument("--epoch", type=int, required=True, help="show로 확인한 현재 epoch")
     s.add_argument("--reason", required=True)
