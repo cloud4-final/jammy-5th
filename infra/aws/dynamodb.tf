@@ -20,7 +20,7 @@ resource "aws_dynamodb_table" "lease" {
 locals {
   lease_operator_principals = [
     "arn:aws:iam::${data.aws_caller_identity.current.account_id}:user/seokhyun",
-    aws_iam_user.hyunseo.arn,
+    aws_iam_user.hyeonseo.arn,
   ]
 }
 
@@ -65,8 +65,8 @@ resource "aws_iam_role_policy" "lease_operator" {
 }
 
 # 현서님 사용자: 액세스 키·로그인 프로필은 콘솔/CLI로 따로 발급 (tfstate에 비밀값 금지)
-resource "aws_iam_user" "hyunseo" {
-  name = "jammy-hyunseo"
+resource "aws_iam_user" "hyeonseo" {
+  name = "jammy-hyeonseo"
   path = "/human/"
   tags = { Component = "lease" }
 }
@@ -76,8 +76,8 @@ resource "aws_iam_group" "lease_operators" {
   path = "/human/"
 }
 
-resource "aws_iam_user_group_membership" "hyunseo" {
-  user   = aws_iam_user.hyunseo.name
+resource "aws_iam_user_group_membership" "hyeonseo" {
+  user   = aws_iam_user.hyeonseo.name
   groups = [aws_iam_group.lease_operators.name]
 }
 
