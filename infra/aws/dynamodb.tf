@@ -16,7 +16,15 @@ resource "aws_dynamodb_table" "lease" {
   }
 }
 
-# 문지기: 우리 계정 사람 + MFA
+# lease 역할을 빌릴 수 있는 사람 명단 (실제 통제는 신뢰 정책에서) (#159)
+locals {
+  lease_operator_principals = [
+    "arn:aws:iam::${data.aws_caller_identity.current.account_id}:user/seokhyun",
+    aws_iam_user.hyunseo.arn,
+  ]
+}
+
+# 문지기: 명단에 있는 사람 + MFA + 세션 이름 = 본인 이름
 resource "aws_iam_role" "lease_operator" {
   name                 = "jammy-lease-operator"
   max_session_duration = 3600 # 빌린 권한은 최대 1시간
@@ -27,7 +35,11 @@ resource "aws_iam_role" "lease_operator" {
       Effect    = "Allow"
       Principal = { AWS = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root" }
       Action    = "sts:AssumeRole"
-      Condition = { Bool = { "aws:MultiFactorAuthPresent" = "true" } }
+      Condition = {
+        Bool         = { "aws:MultiFactorAuthPresent" = "true" }
+        ArnEquals    = { "aws:PrincipalArn" = local.lease_operator_principals }
+        StringEquals = { "sts:RoleSessionName" = "$${aws:username}" } # CloudTrail에 누가 썼는지 남김
+      }
     }]
   })
 
@@ -52,16 +64,43 @@ resource "aws_iam_role_policy" "lease_operator" {
   })
 }
 
-# 입장권: admins 그룹은 이 역할을 빌릴 수 있음
-resource "aws_iam_group_policy" "admins_assume_lease_operator" {
+# 현서님 사용자: 액세스 키·로그인 프로필은 콘솔/CLI로 따로 발급 (tfstate에 비밀값 금지)
+resource "aws_iam_user" "hyunseo" {
+  name = "jammy-hyunseo"
+  path = "/human/"
+  tags = { Component = "lease" }
+}
+
+resource "aws_iam_group" "lease_operators" {
+  name = "jammy-lease-operators"
+  path = "/human/"
+}
+
+resource "aws_iam_user_group_membership" "hyunseo" {
+  user   = aws_iam_user.hyunseo.name
+  groups = [aws_iam_group.lease_operators.name]
+}
+
+# 입장권 + 본인 MFA 등록만
+resource "aws_iam_group_policy" "lease_operators" {
   name  = "assume-lease-operator"
-  group = "admins"
+  group = aws_iam_group.lease_operators.name
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = "sts:AssumeRole"
-      Resource = aws_iam_role.lease_operator.arn
-    }]
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "sts:AssumeRole"
+        Resource = aws_iam_role.lease_operator.arn
+      },
+      {
+        Effect = "Allow"
+        Action = ["iam:CreateVirtualMFADevice", "iam:EnableMFADevice", "iam:ListMFADevices"]
+        Resource = [
+          "arn:aws:iam::${data.aws_caller_identity.current.account_id}:mfa/$${aws:username}",
+          "arn:aws:iam::${data.aws_caller_identity.current.account_id}:user/human/$${aws:username}",
+        ]
+      },
+    ]
   })
 }
