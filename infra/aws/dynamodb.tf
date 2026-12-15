@@ -94,12 +94,24 @@ resource "aws_iam_group_policy" "lease_operators" {
         Resource = aws_iam_role.lease_operator.arn
       },
       {
+        Sid    = "SelfMfaRead"
         Effect = "Allow"
-        Action = ["iam:CreateVirtualMFADevice", "iam:EnableMFADevice", "iam:ListMFADevices"]
+        Action = "iam:ListMFADevices"
         Resource = [
           "arn:aws:iam::${data.aws_caller_identity.current.account_id}:mfa/$${aws:username}",
           "arn:aws:iam::${data.aws_caller_identity.current.account_id}:user/human/$${aws:username}",
         ]
+      },
+      {
+        # 등록 기간만 허용. 키 유출 시 MFA 추가 등록 방지
+        Sid    = "SelfMfaSetup"
+        Effect = "Allow"
+        Action = ["iam:CreateVirtualMFADevice", "iam:EnableMFADevice", "iam:DeleteVirtualMFADevice"]
+        Resource = [
+          "arn:aws:iam::${data.aws_caller_identity.current.account_id}:mfa/$${aws:username}",
+          "arn:aws:iam::${data.aws_caller_identity.current.account_id}:user/human/$${aws:username}",
+        ]
+        Condition = { DateLessThan = { "aws:CurrentTime" = "2026-12-18T00:00:00+09:00" } }
       },
     ]
   })
