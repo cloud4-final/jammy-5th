@@ -169,7 +169,7 @@ fi
 if [ $DRY = 1 ]; then
   step "1~8 (미리보기)"
   plan "승인 'A로 복귀' 1번, 이후 자동 진행 (단계 실패 시 멈춤)"
-  plan "lease 전환: holder B→A, epoch $L_EPOCH→+1 (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
+  plan "lease 전환: holder B→A, epoch $L_EPOCH→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
   plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인"
   plan "db-b2 정상 종료, db-main이 마지막 기록까지 받았는지 확인"
   plan "db-main 승격"
@@ -189,7 +189,7 @@ step "1 사람 승인"; approve "A로 복귀"
 step "2 lease A 전환"
 if [ "$L_HOLDER" = B ]; then
   lease_state && [ "$L_HOLDER" = B ] || die "승인 사이 lease가 바뀜: holder=$L_HOLDER (아무것도 안 바뀜)"
-  lease switch --holder B --to A --epoch "$L_EPOCH" --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" || die "lease 전환 거절 (아무것도 안 바뀜)"
+  lease switch --holder B --to A --epoch "$L_EPOCH" --expired --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" || die "lease 전환 거절 (아무것도 안 바뀜)"
   lease_state && [ "$L_HOLDER" = A ] || die "전환 뒤에도 lease가 A가 아님"
 fi
 echo "lease: holder=A epoch=$L_EPOCH (A dispatcher·processor는 db-main 승격 전까지 0개)"
