@@ -47,6 +47,27 @@ resource "aws_cloudwatch_event_target" "edge_state_change_sns" {
   arn  = aws_sns_topic.alerts.arn # 원본 이벤트 그대로 → Chatbot이 카드로 표시
 }
 
+# 허브 정지 시작 즉시 알림 (#165)
+# W1에서 StatusCheckFailed 경보로는 정지 인지에 8분 → edge(#161)와 같은 EventBridge 방식
+resource "aws_cloudwatch_event_rule" "hub_state_change" {
+  name        = "jammy-hub-state-change"
+  description = "허브 EC2 stopping/stopped/shutting-down/terminated 알림 (#165)"
+  event_pattern = jsonencode({
+    source      = ["aws.ec2"]
+    detail-type = ["EC2 Instance State-change Notification"]
+    detail = {
+      instance-id = [aws_instance.hub.id]
+      state       = ["stopping", "stopped", "shutting-down", "terminated"]
+    }
+  })
+  tags = { Component = "hub" }
+}
+
+resource "aws_cloudwatch_event_target" "hub_state_change_sns" {
+  rule = aws_cloudwatch_event_rule.hub_state_change.name
+  arn  = aws_sns_topic.alerts.arn # 원본 이벤트 그대로 → Chatbot이 카드로 표시
+}
+
 # 토픽 정책: AWS 기본 정책 문장을 그대로 두고 EventBridge Publish만 추가
 data "aws_iam_policy_document" "alerts_topic" {
   policy_id = "__default_policy_ID"
@@ -89,6 +110,23 @@ data "aws_iam_policy_document" "alerts_topic" {
       test     = "ArnEquals"
       variable = "aws:SourceArn"
       values   = [aws_cloudwatch_event_rule.edge_state_change.arn]
+    }
+  }
+
+  # 기존 문장은 edge 규칙 ARN으로만 제한되어 있어 허브 규칙용 문장을 따로 추가 (#165)
+  statement {
+    sid    = "AllowEventBridgeHubStateChange"
+    effect = "Allow"
+    principals {
+      type        = "Service"
+      identifiers = ["events.amazonaws.com"]
+    }
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.alerts.arn]
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:SourceArn"
+      values   = [aws_cloudwatch_event_rule.hub_state_change.arn]
     }
   }
 }
