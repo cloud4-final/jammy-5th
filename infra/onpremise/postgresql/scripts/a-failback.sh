@@ -30,7 +30,7 @@ step() { echo; echo "##### [$(ts) KST, +$(( $(date +%s) - T0 ))초] $*"; }
 die() { echo "[멈춤] $*"; echo "기록: $LOG"; exit 1; }
 plan() { echo "  (미리보기) 할 일: $*"; }
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
-pq() { "${SSH[@]}" "$1" 'cd /tmp && sudo -n runuser -u postgres -- psql -X -At -v ON_ERROR_STOP=1' <<<"$2"; }
+pq() { "${SSH[@]}" "$1" 'cd /tmp && sudo -n runuser -u postgres -- psql -d jammy -X -At -v ON_ERROR_STOP=1' <<<"$2"; }
 rs() { local h=$1; shift; "${SSH[@]}" "$h" "cd /tmp && $*"; }
 ka() { "${SSH[@]}" cp-a1 sudo -n k3s kubectl -n jammy "$@" </dev/null; }
 kb() { "${SSH[@]}" cp-b2 sudo -n k3s kubectl -n jammy "$@" </dev/null; }
@@ -189,7 +189,18 @@ step "1 사람 승인"; approve "A로 복귀"
 step "2 lease A 전환"
 if [ "$L_HOLDER" = B ]; then
   lease_state && [ "$L_HOLDER" = B ] || die "승인 사이 lease가 바뀜: holder=$L_HOLDER (아무것도 안 바뀜)"
-  lease switch --holder B --to A --epoch "$L_EPOCH" --expired --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" || die "lease 전환 거절 (아무것도 안 바뀜)"
+  # B 입구 먼저 닫고 남은 계량을 B processor가 다 넣은 뒤 lease 전환 (전환 뒤 B는 fence라 처리 못 함, 12/16 9건 미처리)
+  [ -s "$STATE/b-replicas.txt" ] || kb get deploy "${B_APPS[@]}" --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/b-replicas.txt"
+  IB=$(awk '$1=="jammy-platform-ingest-b"{print $2}' "$STATE/b-replicas.txt")
+  kb scale deploy jammy-platform-ingest-b --replicas=0 >/dev/null || die "ingest-b 0으로 줄이기 실패 (아무것도 안 바뀜)"
+  echo "ingest-b 0: B로 새 계량 안 들어감 (송신기는 A 입구가 뜰 때까지 재시도)"
+  np='?'; for i in $(seq 1 12); do
+    np=$("${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null | jq -r '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .consumer_detail[]? | select(.name=="processor") | (.num_pending+.num_ack_pending)][0] // "?"' 2>/dev/null)
+    [ "$np" = 0 ] && break; sleep 5
+  done
+  echo "raw-b processor 남은 것: $np (0이면 B 계량 모두 DB 반영, 아니면 재주입 대상)"
+  lease switch --holder B --to A --epoch "$L_EPOCH" --expired --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" \
+    || { kb scale deploy jammy-platform-ingest-b --replicas="${IB:-1}" >/dev/null; die "lease 전환 거절, ingest-b 원래대로 ${IB:-1}개 (그 밖에 바뀐 것 없음)"; }
   lease_state && [ "$L_HOLDER" = A ] || die "전환 뒤에도 lease가 A가 아님"
 fi
 echo "lease: holder=A epoch=$L_EPOCH (A dispatcher·processor는 db-main 승격 전까지 0개)"
