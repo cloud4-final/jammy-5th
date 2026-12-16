@@ -107,10 +107,13 @@ def cmd_takeover(t, args):
 def cmd_switch(t, args):
     if args.holder == args.to:
         fail("같은 거점으로는 전환 불가")
+    now = int(time.time())
+    # --expired: 만료 상태로 넘겨 새 주인 dispatcher가 첫 갱신으로 유효화 (그 전엔 라우터가 SQS 보관, #163)
+    expires = now if args.expired else now + TTL
     cond_update(t,
                 "SET #h=:new, #e=#e+:one, #x=:x, #u=:u, #r=:r",
                 "#h=:cur AND #e=:e",                          # 만료 여부와 무관, 주인·epoch 일치만
-                {":new": args.to, ":one": 1, ":x": int(time.time()) + TTL, ":u": who(),
+                {":new": args.to, ":one": 1, ":x": expires, ":u": who(),
                  ":r": args.reason, ":cur": args.holder, ":e": args.epoch},
                 "주인 또는 epoch 불일치")
 
@@ -138,6 +141,8 @@ def main():
     s.add_argument("--to", choices=["A", "B"], required=True)
     s.add_argument("--epoch", type=int, required=True)
     s.add_argument("--reason", required=True)
+    s.add_argument("--expired", action="store_true",
+                   help="만료 상태로 전환 (새 주인 dispatcher 갱신 전까지 라우터가 SQS 보관)")
 
     args = p.parse_args()
     cmds = {"show": cmd_show, "init": cmd_init, "renew": cmd_renew,
