@@ -198,7 +198,15 @@ if [ "$L_HOLDER" = B ]; then
     np=$("${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null | jq -r '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .consumer_detail[]? | select(.name=="processor") | (.num_pending+.num_ack_pending)][0] // "?"' 2>/dev/null)
     [ "$np" = 0 ] && break; sleep 5
   done
-  echo "raw-b processor 남은 것: $np (0이면 B 계량 모두 DB 반영, 아니면 재주입 대상)"
+  echo "raw-b processor 남은 것: $np (0이면 B 계량 모두 DB 반영)"
+  if [ "$np" != 0 ]; then
+    lease_state; bw=$(pq db-b2 "select pg_is_in_recovery()::text || ' ' || coalesce((select fenced::text from jammy.site_lease_state where site_id='jammy-b'),'-')" 2>/dev/null)
+    if [ "$L_HOLDER" = B ] && [ "$bw" = "false false" ]; then
+      kb scale deploy jammy-platform-ingest-b --replicas="${IB:-1}" >/dev/null
+      die "B 계량 반영 확인 안 됨 (남은 것 $np). lease 전환 중단, ingest-b 원래대로 ${IB:-1}개, B 계속 주인"
+    fi
+    die "B 계량 반영 확인 안 됨 (남은 것 $np), B 쓰기 상태도 확인 안 됨 (lease=$L_HOLDER, db-b2 복제본·fenced=$bw). ingest-b 0 유지, 사람 판단 필요"
+  fi
   lease switch --holder B --to A --epoch "$L_EPOCH" --expired --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" \
     || { kb scale deploy jammy-platform-ingest-b --replicas="${IB:-1}" >/dev/null; die "lease 전환 거절, ingest-b 원래대로 ${IB:-1}개 (그 밖에 바뀐 것 없음)"; }
   lease_state && [ "$L_HOLDER" = A ] || die "전환 뒤에도 lease가 A가 아님"
