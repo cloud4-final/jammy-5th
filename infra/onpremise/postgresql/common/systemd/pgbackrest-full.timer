@@ -1,8 +1,8 @@
 [Unit]
-Description=pgBackRest full backup (Sun 03:00 KST)
+Description=pgBackRest full backup (Sun 03:15 KST)
 
 [Timer]
-OnCalendar=Sun *-*-* 03:00:00 Asia/Seoul
+OnCalendar=Sun *-*-* 03:15:00 Asia/Seoul
 Persistent=true
 Unit=pgbackrest-backup@full.service
 

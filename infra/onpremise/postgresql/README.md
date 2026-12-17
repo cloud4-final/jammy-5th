@@ -35,8 +35,8 @@
 
 | timer | 일정 (KST) | db-main | db-a1 | db-a2 | db-b2 |
 |---|---|---|---|---|---|
-| `pgbackrest-full.timer` | 매주 일 03:00 | 켜짐 | 켜짐 | 켜짐 | 켜짐 (repo3만) |
-| `pgbackrest-diff.timer` | 월~토 03:00 | 켜짐 | 켜짐 | 켜짐 | 켜짐 (repo3만) |
+| `pgbackrest-full.timer` | 매주 일 03:15 | 켜짐 | 켜짐 | 켜짐 | 켜짐 (repo3만) |
+| `pgbackrest-diff.timer` | 월~토 03:15 | 켜짐 | 켜짐 | 켜짐 | 켜짐 (repo3만) |
 | `pgbackrest-restore-test.timer` | 매월 1일 04:00 | 없음 | 꺼짐 | 꺼짐 | 없음 |
 | `jammy-pgbackrest-metrics.timer` | 5분마다 | 켜짐 | 켜짐 | 켜짐 | 켜짐 (12/11) |
 
