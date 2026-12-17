@@ -192,21 +192,36 @@ if [ "$L_HOLDER" = B ]; then
   # B 입구 먼저 닫고 남은 계량을 B processor가 다 넣은 뒤 lease 전환 (전환 뒤 B는 fence라 처리 못 함, 12/16 9건 미처리)
   [ -s "$STATE/b-replicas.txt" ] || kb get deploy "${B_APPS[@]}" --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/b-replicas.txt"
   IB=$(awk '$1=="jammy-platform-ingest-b"{print $2}' "$STATE/b-replicas.txt")
+  # 전환 중단 시 되돌리기: B가 주인이고 db-b2에 쓸 수 있으면 ingest-b 복구, 아니면 상태·조치를 남기고 멈춤
+  # (set -e라도 여기 조회 실패로 꺼지지 않게 모든 조회에 || 처리)
+  b_back() {
+    local why=$1 lh=조회실패 bw
+    if lease_state 2>/dev/null; then lh=$L_HOLDER; fi
+    bw=$(pq db-b2 "select pg_is_in_recovery()::text || ' ' || coalesce((select fenced::text from jammy.site_lease_state where site_id='jammy-b'),'-')" 2>/dev/null) || bw=조회실패
+    if [ "$lh" = B ] && [ "$bw" = "false false" ]; then
+      if kb scale deploy jammy-platform-ingest-b --replicas="${IB:-1}" >/dev/null 2>&1; then
+        die "$why. lease 전환 중단, ingest-b 원래대로 ${IB:-1}개, B 계속 주인"
+      fi
+      why="$why, ingest-b 복구 명령도 실패"
+    fi
+    echo "현재 상태: lease=$lh, db-b2 복제본·fenced=$bw, ingest-b 0개"
+    echo "조치: lease holder=B, db-b2 'false false' 확인 뒤 cp-b2에서 kubectl -n jammy scale deploy jammy-platform-ingest-b --replicas=${IB:-1}"
+    die "$why. B 쓰기 가능 확인 안 됨, ingest-b 0 유지, 사람 판단 필요"
+  }
   kb scale deploy jammy-platform-ingest-b --replicas=0 >/dev/null || die "ingest-b 0으로 줄이기 실패 (아무것도 안 바뀜)"
-  echo "ingest-b 0: B로 새 계량 안 들어감 (송신기는 A 입구가 뜰 때까지 재시도)"
+  # 줄이기 요청 뒤에도 종료 중인 Pod가 받은 요청을 raw-b에 넣을 수 있음 → Pod가 실제로 사라진 뒤 큐 판정
+  ip='?'; for i in $(seq 1 12); do
+    if out=$(kb get pods --no-headers 2>/dev/null); then ip=$(grep -c '^jammy-platform-ingest-b-' <<<"$out" || true); else ip='?'; fi
+    [ "$ip" = 0 ] && break; sleep 5
+  done
+  [ "$ip" = 0 ] || b_back "ingest-b Pod 종료 확인 안 됨 (남은 Pod $ip)"
+  echo "ingest-b Pod 0개: B로 새 계량 안 들어감 (송신기는 A 입구가 뜰 때까지 재시도)"
   np='?'; for i in $(seq 1 12); do
-    np=$("${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null | jq -r '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .consumer_detail[]? | select(.name=="processor") | (.num_pending+.num_ack_pending)][0] // "?"' 2>/dev/null)
+    np=$("${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null | jq -r '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .consumer_detail[]? | select(.name=="processor") | (.num_pending+.num_ack_pending)][0] // "?"' 2>/dev/null) || np='?'
     [ "$np" = 0 ] && break; sleep 5
   done
   echo "raw-b processor 남은 것: $np (0이면 B 계량 모두 DB 반영)"
-  if [ "$np" != 0 ]; then
-    lease_state; bw=$(pq db-b2 "select pg_is_in_recovery()::text || ' ' || coalesce((select fenced::text from jammy.site_lease_state where site_id='jammy-b'),'-')" 2>/dev/null)
-    if [ "$L_HOLDER" = B ] && [ "$bw" = "false false" ]; then
-      kb scale deploy jammy-platform-ingest-b --replicas="${IB:-1}" >/dev/null
-      die "B 계량 반영 확인 안 됨 (남은 것 $np). lease 전환 중단, ingest-b 원래대로 ${IB:-1}개, B 계속 주인"
-    fi
-    die "B 계량 반영 확인 안 됨 (남은 것 $np), B 쓰기 상태도 확인 안 됨 (lease=$L_HOLDER, db-b2 복제본·fenced=$bw). ingest-b 0 유지, 사람 판단 필요"
-  fi
+  [ "$np" = 0 ] || b_back "B 계량 반영 확인 안 됨 (남은 것 ${np:-?})"
   lease switch --holder B --to A --epoch "$L_EPOCH" --expired --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" \
     || { kb scale deploy jammy-platform-ingest-b --replicas="${IB:-1}" >/dev/null; die "lease 전환 거절, ingest-b 원래대로 ${IB:-1}개 (그 밖에 바뀐 것 없음)"; }
   lease_state && [ "$L_HOLDER" = A ] || die "전환 뒤에도 lease가 A가 아님"
