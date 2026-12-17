@@ -4,7 +4,7 @@
 #   a-failback.sh rejoin     [--dry-run]  1단계: A를 조용히 시키고, A DB 3대를 B 뒤에 붙임 (B는 계속 운영)
 #   a-failback.sh switchover [--dry-run]  2단계: 점검 시간에 주 DB를 db-main으로 되돌림 (몇 분 저장 멈춤)
 # 사람 승인: rejoin 전 "A 붙이기", switchover 전 "A로 복귀" (승인 뒤 lease A 전환까지 이어서 진행, 단계 실패 시 멈춤)
-# switchover 순서: A 복제 확인 → lease A → B 앱 0 → db-b2 종료 → 위치 비교 → db-main 승격 → A 앱 기동 → db-b2 재연결
+# switchover 순서: A 복제 확인 → B 입구 0·raw-b 비우기 → lease A → B 앱 0 → db-b2 종료 → 위치 비교 → db-main 승격 → A 앱 기동 → db-b2 재연결
 # lease A부터 db-main 승격까지 A dispatcher·processor는 0개 유지 (A DB가 아직 복제본이라 저장 실패 방지)
 # DB 비밀번호는 화면에 안 나옴: db-a1의 접속 설정 줄을 서버끼리 그대로 옮겨 씀
 set -euo pipefail
@@ -30,7 +30,7 @@ step() { echo; echo "##### [$(ts) KST, +$(( $(date +%s) - T0 ))초] $*"; }
 die() { echo "[멈춤] $*"; echo "기록: $LOG"; exit 1; }
 plan() { echo "  (미리보기) 할 일: $*"; }
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
-pq() { "${SSH[@]}" "$1" 'cd /tmp && sudo -n runuser -u postgres -- psql -X -At -v ON_ERROR_STOP=1' <<<"$2"; }
+pq() { "${SSH[@]}" "$1" 'cd /tmp && sudo -n runuser -u postgres -- psql -d jammy -X -At -v ON_ERROR_STOP=1' <<<"$2"; }
 rs() { local h=$1; shift; "${SSH[@]}" "$h" "cd /tmp && $*"; }
 ka() { "${SSH[@]}" cp-a1 sudo -n k3s kubectl -n jammy "$@" </dev/null; }
 kb() { "${SSH[@]}" cp-b2 sudo -n k3s kubectl -n jammy "$@" </dev/null; }
@@ -169,6 +169,8 @@ fi
 if [ $DRY = 1 ]; then
   step "1~8 (미리보기)"
   plan "승인 'A로 복귀' 1번, 이후 자동 진행 (단계 실패 시 멈춤)"
+  plan "B 입구 닫기: ingest-b 0, Pod 0개 확인 (최대 60초)"
+  plan "raw-b processor 남은 것 0 확인 (최대 60초). 0이 아니면 lease 전환 안 하고 ingest-b 원래대로"
   plan "lease 전환: holder B→A, epoch $L_EPOCH→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
   plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인"
   plan "db-b2 정상 종료, db-main이 마지막 기록까지 받았는지 확인"
@@ -189,8 +191,42 @@ step "1 사람 승인"; approve "A로 복귀"
 step "2 lease A 전환"
 if [ "$L_HOLDER" = B ]; then
   lease_state && [ "$L_HOLDER" = B ] || die "승인 사이 lease가 바뀜: holder=$L_HOLDER (아무것도 안 바뀜)"
-  lease switch --holder B --to A --epoch "$L_EPOCH" --expired --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" || die "lease 전환 거절 (아무것도 안 바뀜)"
-  lease_state && [ "$L_HOLDER" = A ] || die "전환 뒤에도 lease가 A가 아님"
+  # B 입구 먼저 닫고 남은 계량을 B processor가 다 넣은 뒤 lease 전환 (전환 뒤 B는 fence라 처리 못 함, 12/16 9건 미처리)
+  [ -s "$STATE/b-replicas.txt" ] || kb get deploy "${B_APPS[@]}" --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/b-replicas.txt"
+  IB=$(awk '$1=="jammy-platform-ingest-b"{print $2}' "$STATE/b-replicas.txt")
+  # 전환 중단 시 되돌리기: B가 주인이고 db-b2에 쓸 수 있으면 ingest-b 복구, 아니면 상태·조치를 남기고 멈춤
+  # (set -e라도 여기 조회 실패로 꺼지지 않게 모든 조회에 || 처리)
+  b_back() {
+    local why=$1 lh=조회실패 bw
+    if lease_state 2>/dev/null; then lh=$L_HOLDER; fi
+    bw=$(pq db-b2 "select pg_is_in_recovery()::text || ' ' || coalesce((select fenced::text from jammy.site_lease_state where site_id='jammy-b'),'-')" 2>/dev/null) || bw=조회실패
+    if [ "$lh" = B ] && [ "$bw" = "false false" ]; then
+      if kb scale deploy jammy-platform-ingest-b --replicas="${IB:-1}" >/dev/null 2>&1; then
+        die "$why. lease 전환 중단, ingest-b 원래대로 ${IB:-1}개, B 계속 주인"
+      fi
+      why="$why, ingest-b 복구 명령도 실패"
+    fi
+    echo "현재 상태: lease=$lh, db-b2 복제본·fenced=$bw, ingest-b 0개"
+    echo "조치: lease holder=B, db-b2 'false false' 확인 뒤 cp-b2에서 kubectl -n jammy scale deploy jammy-platform-ingest-b --replicas=${IB:-1}"
+    die "$why. B 쓰기 가능 확인 안 됨, ingest-b 0 유지, 사람 판단 필요"
+  }
+  kb scale deploy jammy-platform-ingest-b --replicas=0 >/dev/null || die "ingest-b 0으로 줄이기 실패 (아무것도 안 바뀜)"
+  # 줄이기 요청 뒤에도 종료 중인 Pod가 받은 요청을 raw-b에 넣을 수 있음 → Pod가 실제로 사라진 뒤 큐 판정
+  ip='?'; for i in $(seq 1 12); do
+    if out=$(kb get pods --no-headers 2>/dev/null); then ip=$(grep -c '^jammy-platform-ingest-b-' <<<"$out" || true); else ip='?'; fi
+    [ "$ip" = 0 ] && break; sleep 5
+  done
+  [ "$ip" = 0 ] || b_back "ingest-b Pod 종료 확인 안 됨 (남은 Pod $ip)"
+  echo "ingest-b Pod 0개: B로 새 계량 안 들어감 (송신기는 A 입구가 뜰 때까지 재시도)"
+  np='?'; for i in $(seq 1 12); do
+    np=$("${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null | jq -r '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .consumer_detail[]? | select(.name=="processor") | (.num_pending+.num_ack_pending)][0] // "?"' 2>/dev/null) || np='?'
+    [ "$np" = 0 ] && break; sleep 5
+  done
+  echo "raw-b processor 남은 것: $np (0이면 B 계량 모두 DB 반영)"
+  [ "$np" = 0 ] || b_back "B 계량 반영 확인 안 됨 (남은 것 ${np:-?})"
+  lease switch --holder B --to A --epoch "$L_EPOCH" --expired --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" \
+    || b_back "lease 전환 실패 또는 시간 초과"
+  lease_state && [ "$L_HOLDER" = A ] || b_back "전환 뒤 lease A 확인 안 됨"
 fi
 echo "lease: holder=A epoch=$L_EPOCH (A dispatcher·processor는 db-main 승격 전까지 0개)"
 for i in $(seq 1 6); do
