@@ -4,7 +4,7 @@
 #   a-failback.sh rejoin     [--dry-run]  1단계: A를 조용히 시키고, A DB 3대를 B 뒤에 붙임 (B는 계속 운영)
 #   a-failback.sh switchover [--dry-run]  2단계: 점검 시간에 주 DB를 db-main으로 되돌림 (몇 분 저장 멈춤)
 # 사람 승인: rejoin 전 "A 붙이기", switchover 전 "A로 복귀" (승인 뒤 lease A 전환까지 이어서 진행, 단계 실패 시 멈춤)
-# switchover 순서: A 복제 확인 → lease A → B 앱 0 → db-b2 종료 → 위치 비교 → db-main 승격 → A 앱 기동 → db-b2 재연결
+# switchover 순서: A 복제 확인 → B 입구 0·raw-b 비우기 → lease A → B 앱 0 → db-b2 종료 → 위치 비교 → db-main 승격 → A 앱 기동 → db-b2 재연결
 # lease A부터 db-main 승격까지 A dispatcher·processor는 0개 유지 (A DB가 아직 복제본이라 저장 실패 방지)
 # DB 비밀번호는 화면에 안 나옴: db-a1의 접속 설정 줄을 서버끼리 그대로 옮겨 씀
 set -euo pipefail
@@ -169,6 +169,8 @@ fi
 if [ $DRY = 1 ]; then
   step "1~8 (미리보기)"
   plan "승인 'A로 복귀' 1번, 이후 자동 진행 (단계 실패 시 멈춤)"
+  plan "B 입구 닫기: ingest-b 0, Pod 0개 확인 (최대 60초)"
+  plan "raw-b processor 남은 것 0 확인 (최대 60초). 0이 아니면 lease 전환 안 하고 ingest-b 원래대로"
   plan "lease 전환: holder B→A, epoch $L_EPOCH→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
   plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인"
   plan "db-b2 정상 종료, db-main이 마지막 기록까지 받았는지 확인"
@@ -223,8 +225,8 @@ if [ "$L_HOLDER" = B ]; then
   echo "raw-b processor 남은 것: $np (0이면 B 계량 모두 DB 반영)"
   [ "$np" = 0 ] || b_back "B 계량 반영 확인 안 됨 (남은 것 ${np:-?})"
   lease switch --holder B --to A --epoch "$L_EPOCH" --expired --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" \
-    || { kb scale deploy jammy-platform-ingest-b --replicas="${IB:-1}" >/dev/null; die "lease 전환 거절, ingest-b 원래대로 ${IB:-1}개 (그 밖에 바뀐 것 없음)"; }
-  lease_state && [ "$L_HOLDER" = A ] || die "전환 뒤에도 lease가 A가 아님"
+    || b_back "lease 전환 실패 또는 시간 초과"
+  lease_state && [ "$L_HOLDER" = A ] || b_back "전환 뒤 lease A 확인 안 됨"
 fi
 echo "lease: holder=A epoch=$L_EPOCH (A dispatcher·processor는 db-main 승격 전까지 0개)"
 for i in $(seq 1 6); do
