@@ -8,7 +8,6 @@ KVM 호스트 5대의 jammy 전용 방화벽 규칙. k3s·libvirt·Tailscale 규
 | `inet jammy_host_mss` | 터널 TCP MSS 1240 | 5대 `wg2`·`wg-aws`, 본체만 `wg-d1` 추가 |
 | `/etc/iptables/rules.v4` | iptables JAMMY-FWD·JAMMY-NAT·MASQUERADE (부팅 때 netfilter-persistent가 읽음). `files/<호스트>/rules.v4`를 서버 파일 그대로 옮긴 사본 (12/18) | 5대 (권한 A 640, B 644) |
 
-
 - rules.v4는 파일만 배포한다. reload·`iptables-restore`를 하지 않으므로 실행 중 규칙은 바뀌지 않고, 다음 부팅부터 반영된다. 실행 중 규칙도 바꿔야 하면 사람이 시간을 정해 손으로 한다.
 - A 3대 rules.v4에는 11/20 저장 때 들어간 Tailscale 규칙(ts-*, mark 0xff0000)이 같이 있다. 방화벽 nft 통합 때 뺄 예정.
 - 부팅 때 `jammy-host-fw.service`가 `/etc/jammy/host-fw.nft`만 올린다 (`nftables.service` 사용 안 함).
