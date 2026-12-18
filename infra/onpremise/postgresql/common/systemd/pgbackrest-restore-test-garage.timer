@@ -1,0 +1,10 @@
+[Unit]
+Description=pgBackRest restore test from Garage repo2 (daily 04:30 KST)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 Asia/Seoul
+Persistent=true
+Unit=pgbackrest-restore-test@2.service
+
+[Install]
+WantedBy=timers.target

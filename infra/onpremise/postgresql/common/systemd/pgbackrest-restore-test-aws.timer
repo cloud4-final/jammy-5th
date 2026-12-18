@@ -1,0 +1,10 @@
+[Unit]
+Description=pgBackRest restore test from AWS repo3 (Sunday 05:00 KST)
+
+[Timer]
+OnCalendar=Sun *-*-* 05:00:00 Asia/Seoul
+Persistent=true
+Unit=pgbackrest-restore-test@3.service
+
+[Install]
+WantedBy=timers.target
