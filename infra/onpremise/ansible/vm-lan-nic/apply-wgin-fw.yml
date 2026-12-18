@@ -1,0 +1,70 @@
+---
+# 수신기 VM(app-a1·app-a2)의 wg-in 입구 터널 표(inet jammy_wgin): 새 연결에 표시(0x71·0x72)를 붙여
+# 응답이 들어온 wg-in으로 나가게 하고, 31801·31802·ICMP·그 밖을 카운터로 센다. MSS 1240 고정.
+# 12/18 서버 파일(/etc/jammy/wgin-fw.nft, jammy-wgin-fw.service)과 md5가 같게 옮겼다.
+# wg-in 설정(/etc/wireguard/wg-in*.conf)은 키 때문에 배포하지 않는다 (../../hosts/app-a*/wireguard/ 사본).
+# 표가 바뀔 때만 서비스를 다시 시작한다 (표를 지우고 다시 올림, 카운터가 0이 됨).
+# 실행 예 (vm-lan-nic 폴더에서):
+#   ansible-playbook -i 'app-a1,' apply-wgin-fw.yml -e @vms/jammy-a1/app-a1.yml -K --check --diff
+#   ansible-playbook -i 'app-a1,' apply-wgin-fw.yml -e @vms/jammy-a1/app-a1.yml -K -e confirm_wgin_fw=true
+
+- name: 수신기 VM wg-in 표
+  hosts: "{{ vm_host }}"
+  become: true
+  gather_facts: false
+  vars:
+    confirm_wgin_fw: false
+  tasks:
+    - name: 실행 잠금 확인 (--check 는 잠금 없이 미리보기 가능)
+      ansible.builtin.assert:
+        that: [confirm_wgin_fw | bool or ansible_check_mode]
+        fail_msg: "-e confirm_wgin_fw=true 로 실행하세요."
+
+    - name: VM 이름 확인
+      ansible.builtin.command: hostname
+      register: vm_hostname
+      changed_when: false
+      check_mode: false
+
+    - name: 지정한 VM인지 확인
+      ansible.builtin.assert:
+        that: [vm_hostname.stdout == vm_name]
+        fail_msg: "대상 VM이 {{ vm_name }} 이 아닙니다."
+
+    - name: wg-in 표 규칙
+      ansible.builtin.template:
+        src: templates/wgin-fw.nft.j2
+        dest: /etc/jammy/wgin-fw.nft
+        owner: root
+        group: root
+        mode: "0644"
+        validate: nft -c -f %s
+      register: wgin_file
+
+    - name: wg-in 표 서비스
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/jammy-wgin-fw.service
+        content: |
+          [Unit]
+          Description=jammy wg-in tunnel table (inet jammy_wgin)
+          After=network.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/sbin/nft -f /etc/jammy/wgin-fw.nft
+          ExecStop=/usr/sbin/nft delete table inet jammy_wgin
+
+          [Install]
+          WantedBy=multi-user.target
+        owner: root
+        group: root
+        mode: "0644"
+      register: wgin_unit
+
+    - name: 서비스 켜기 (파일이 바뀐 때만 다시 시작)
+      ansible.builtin.systemd:
+        name: jammy-wgin-fw
+        enabled: true
+        state: "{{ 'restarted' if (wgin_file.changed or wgin_unit.changed) else 'started' }}"
+        daemon_reload: "{{ wgin_unit.changed }}"
