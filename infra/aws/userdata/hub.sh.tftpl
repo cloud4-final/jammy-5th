@@ -20,6 +20,7 @@ iptables -A HUB_FWD -i wg2 -o wg2 -p tcp --dport 5432 -j ACCEPT
 iptables -A HUB_FWD -i wg2 -o wg2 -p tcp --dport 7422 -j ACCEPT
 iptables -A HUB_FWD -i wg2 -o wg2 -p icmp -j ACCEPT
 iptables -A HUB_FWD -i wg2 -o wg2 -s 10.21.10.2/32 -d 10.11.11.5/32 -p tcp --dport 443 -j ACCEPT
+iptables -A HUB_FWD -i wg2 -o wg2 -s 10.21.20.2/32 -d 10.11.20.2/32 -p tcp --dport 31801 -j ACCEPT
 iptables -A HUB_FWD -j DROP
 FW
 chmod +x /usr/local/bin/hub-fw
