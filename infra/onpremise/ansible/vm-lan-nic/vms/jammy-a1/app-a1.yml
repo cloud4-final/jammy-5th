@@ -12,3 +12,7 @@ lan_nics:
     bridge: br-v20
     mac: "52:54:00:a8:14:16"
     addresses: [192.168.20.22/24]
+# wg-in 입구 터널 (apply-wgin-fw.yml). 다정 jammy-load(10.100.7.1)에서 들어옴
+wgin_if: wg-in1
+wgin_mark: "0x71"
+wgin_port: 31801

@@ -1,0 +1,9 @@
+[Unit]
+Description=JAMMY plant route failover (10.99.0.30)
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/usr/local/sbin/jammy-plant-route-failover.sh
+Restart=always
+[Install]
+WantedBy=multi-user.target
