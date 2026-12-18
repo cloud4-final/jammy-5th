@@ -1,0 +1,94 @@
+---
+# 본체(KVM 호스트)의 VM 자동 시작 점검: 5분마다 VM별 자동 시작·실행 상태를 node-exporter 지표 파일로 씀.
+# 읽기만 함. VM 자동 시작 설정을 켜거나 끄지 않는다. obs가 본체 9100을 이미 수집하므로 수집 추가 없음.
+# 경보 규칙은 ../../obs-alerts/vm-autostart.yml (obs /etc/vmalert/alerts/ 에 넣는 것은 준혁).
+# 실행 예 (vm-autostart 폴더에서, 한 대씩):
+#   ansible-playbook -i <인벤토리> apply-vm-autostart.yml -K -l jammy-a2 --check --diff
+#   ansible-playbook -i <인벤토리> apply-vm-autostart.yml -K -l jammy-a2 -e confirm_vm_autostart=true
+
+- name: VM 자동 시작 점검
+  hosts: onprem
+  become: true
+  gather_facts: false
+  vars:
+    confirm_vm_autostart: false
+    # 지표 폴더: A 3대는 Ubuntu 패키지 node-exporter, B 2대는 직접 설치한 node_exporter (host-scripts README)
+    vma_textfile_dir: "{{ '/var/lib/prometheus/node-exporter' if inventory_hostname in groups['onprem_a'] else '/var/lib/node_exporter/textfile' }}"
+    # 꺼져 있어도 정상인 VM (경보 제외)
+    vma_expect_off:
+      jammy-a1: [airflow-restore-test]
+      jammy-b2: [js-b2]
+  tasks:
+    - name: 실행 잠금 확인 (--check 는 잠금 없이 미리보기 가능)
+      ansible.builtin.assert:
+        that: [confirm_vm_autostart | bool or ansible_check_mode]
+        fail_msg: "-e confirm_vm_autostart=true 로 실행하세요."
+
+    - name: 호스트 이름 확인
+      ansible.builtin.command: hostname
+      register: host_name
+      changed_when: false
+      check_mode: false
+
+    - name: 지정한 호스트인지 확인
+      ansible.builtin.assert:
+        that: [host_name.stdout == inventory_hostname]
+        fail_msg: "접속한 기기가 {{ inventory_hostname }} 가 아닙니다."
+
+    - name: 지표 폴더가 있는지 확인
+      ansible.builtin.stat:
+        path: "{{ vma_textfile_dir }}"
+      register: tdir
+      check_mode: false
+
+    - name: 지표 폴더 없으면 멈춤
+      ansible.builtin.assert:
+        that: [tdir.stat.isdir | default(false)]
+        fail_msg: "{{ vma_textfile_dir }} 가 없습니다. node-exporter 폴더를 먼저 확인하세요."
+
+    - name: 점검 스크립트
+      ansible.builtin.copy:
+        src: files/jammy-vm-autostart-check.sh
+        dest: /usr/local/sbin/jammy-vm-autostart-check.sh
+        owner: root
+        group: root
+        mode: "0755"
+      register: f_script
+
+    - name: 본체별 값
+      ansible.builtin.copy:
+        dest: /etc/default/jammy-vm-autostart
+        content: |
+          TEXTFILE_DIR={{ vma_textfile_dir }}
+          JAMMY_VM_EXPECT_OFF="{{ (vma_expect_off[inventory_hostname] | default([])) | join(' ') }}"
+        owner: root
+        group: root
+        mode: "0644"
+      register: f_default
+
+    - name: 서비스와 타이머
+      ansible.builtin.copy:
+        src: "files/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: [jammy-vm-autostart.service, jammy-vm-autostart.timer]
+      register: f_units
+
+    - name: systemd 다시 읽기 (바뀐 파일이 있을 때만)
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: f_units.changed
+
+    - name: 타이머 켜기
+      ansible.builtin.systemd:
+        name: jammy-vm-autostart.timer
+        enabled: true
+        state: started
+
+    - name: 바뀐 게 있으면 지금 한 번 실행 (지표 파일 바로 생성)
+      ansible.builtin.systemd:
+        name: jammy-vm-autostart.service
+        state: started
+      when: f_script.changed or f_default.changed or f_units.changed
