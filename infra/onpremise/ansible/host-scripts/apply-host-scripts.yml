@@ -72,6 +72,15 @@
         that: [host_name.stdout == inventory_hostname]
         fail_msg: "접속한 기기가 {{ inventory_hostname }} 가 아닙니다."
 
+    - name: 배포 폴더 (없으면 만들기, B1·B2엔 /usr/local/libexec 없음)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: "{{ my_parts | map('extract', host_scripts_files) | flatten | map(attribute='dest') | map('dirname') | unique | list }}"
+
     - name: 파일 배포
       ansible.builtin.copy:
         src: "files/{{ item.src }}"
