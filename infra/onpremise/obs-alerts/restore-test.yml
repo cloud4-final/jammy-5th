@@ -1,0 +1,37 @@
+# jammy-obs vmalert 규칙: DB 복원 시험 (../postgresql/common/pgbr-restore-test.sh)
+# obs 서버 /etc/vmalert/alerts/ 에 넣음 (준혁). 지표는 obs의 node_datavm 수집(db-a2 10.11.31.1:9100)으로 들어옴.
+groups:
+  - name: jammy-restore-test
+    rules:
+      - alert: RestoreTestFailed
+        expr: jammy_restore_test_success == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DB 복원 시험 실패 ({{ $labels.store }} repo{{ $labels.repo }})"
+          description: "db-a2에서 journalctl -u pgbackrest-restore-test@{{ $labels.repo }} 확인. 백업이 실제로 복원되지 않을 수 있음."
+      - alert: RestoreTestStaleGarage
+        expr: time() - jammy_restore_test_last_success_timestamp_seconds{store="garage"} > 30 * 3600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Garage 백업 복원 성공이 30시간 넘게 없음"
+          description: "매일 04:30 복원 시험이 안 돌았거나 실패. db-a2의 pgbackrest-restore-test-garage.timer 확인."
+      - alert: RestoreTestStaleAWS
+        expr: time() - jammy_restore_test_last_success_timestamp_seconds{store="aws"} > 8 * 86400
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AWS 백업 복원 성공이 8일 넘게 없음"
+          description: "일요일 05:00 복원 시험이 안 돌았거나 실패. db-a2의 pgbackrest-restore-test-aws.timer 확인."
+      - alert: RestoreTestDataLag
+        expr: jammy_restore_test_success == 1 and jammy_restore_test_data_lag_seconds > 3600
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "복원한 DB가 1시간 넘게 뒤처짐 ({{ $labels.store }})"
+          description: "백업 뒤의 WAL 보관이 멈췄을 수 있음. db-main에서 pgbackrest info, archive 상태 확인."

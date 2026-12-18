@@ -1,0 +1,10 @@
+[Unit]
+Description=pgBackRest restore test from repo%i (separate dir, port 5433)
+After=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pgbr-restore-test.sh %i
+TimeoutStartSec=60min
+Nice=10
+IOSchedulingClass=idle
