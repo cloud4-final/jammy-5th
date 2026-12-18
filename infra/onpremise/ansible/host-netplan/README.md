@@ -8,7 +8,7 @@
 | jammy-main, a1, a2 | 60-vm-bridges.yaml, 65-jammy-lan.yaml | bond0 ARP 감시 대상에 다른 두 호스트 VLAN30 주소 추가 (지원 12/1). apply 없이 sysfs로 바로 추가 |
 | jammy-b1, b2 | 60-jammy-lan-b1/b2.yaml, 62-vm-bridges.yaml | 규칙 4900(to 10.21.0.0/16) 추가, VM 대역 경로를 networkd drop-in(b-vm-route.conf)에서 netplan으로 옮김 |
 
-- 50-temp.yaml(B Wi-Fi 비상, 비밀번호 있음)은 관리하지 않는다.
+- 50-temp.yaml(B Wi-Fi 비상, 비밀번호 있음)은 관리하지 않는다. 12/18 B1·B2 wlo1에 `dhcp4-overrides: { use-dns: false, use-routes: true }`를 손으로 넣었다 (DNS는 유선만, Wi-Fi 기본 경로 metric 600은 유지). 다시 깔 때 같이 넣는다. 원본 백업 /root/50-temp.yaml.bak-1218
 - rp_filter 2는 5대 모두 /etc/sysctl.d에 이미 있어서 건드리지 않는다.
 - WireGuard 규칙(100·5000·4710·4720)과 Tailscale 규칙(5210~5270)은 netplan 밖이다. apply 뒤 지원이 확인·재시작.
 - 파일 이름은 지금과 같다 (이름이 다르면 옛 파일과 겹침). 권한 0600, 바뀌면 원본 백업.
