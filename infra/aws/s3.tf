@@ -68,4 +68,14 @@ resource "aws_s3_bucket_lifecycle_configuration" "backup" {
     noncurrent_version_expiration { noncurrent_days = 7 }
     abort_incomplete_multipart_upload { days_after_initiation = 7 }
   }
+  # Airflow 메타DB 시험 덤프 (#181). 7일 뒤 만료
+  rule {
+    id     = "airflow-meta-b1-retention"
+    status = "Enabled"
+    filter { prefix = "airflow-meta/b1/" }
+
+    expiration { days = 7 }
+    noncurrent_version_expiration { noncurrent_days = 1 }
+    abort_incomplete_multipart_upload { days_after_initiation = 7 }
+  }
 }
