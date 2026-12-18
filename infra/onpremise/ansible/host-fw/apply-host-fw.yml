@@ -18,6 +18,8 @@
     host_fw_src_cidr: "{{ '10.11.0.0/16' if inventory_hostname in groups['onprem_a'] else '10.21.0.0/16' }}"
     host_fw_mss_ifaces: "{{ ['wg2', 'wg-aws', 'wg-d1'] if inventory_hostname == 'jammy-main' else ['wg2', 'wg-aws'] }}"
     host_fw_mss: 1240
+    # jammy_fw (세기만): 공유기·외부 쪽 랜 인터페이스. 여기서 우리 VM 대역으로 들어오는 것을 lan-to-vm으로 센다
+    host_fw_lan_ifaces: "{{ ['bond0.10', 'bond0.20'] if inventory_hostname == 'jammy-main' else (['br-v10', 'br-v20', 'wlo1'] if inventory_hostname in groups['onprem_a'] else ['enp2s0', 'wlo1']) }}"
     # rules.v4 (iptables JAMMY-FWD·NAT): 부팅 때 netfilter-persistent가 읽는 파일. 서버 파일을 글자 그대로 옮겨 둔 사본.
     # 파일만 배포하고 reload·iptables-restore는 하지 않는다 (실행 중 규칙은 안 바뀜, 다음 부팅부터 반영).
     # 권한은 서버와 같게: A 3대 640, B 2대 644 (12/18 확인)
@@ -71,7 +73,7 @@
         dest: /etc/systemd/system/jammy-host-fw.service
         content: |
           [Unit]
-          Description=jammy host firewall (ip jammy_host_nat, inet jammy_host_mss only)
+          Description=jammy host firewall (ip jammy_host_nat, inet jammy_host_mss, inet jammy_fw only)
           After=network.target
 
           [Service]
@@ -81,6 +83,7 @@
           ExecReload=/usr/sbin/nft -f /etc/jammy/host-fw.nft
           ExecStop=/usr/sbin/nft delete table ip jammy_host_nat
           ExecStop=/usr/sbin/nft delete table inet jammy_host_mss
+          ExecStop=/usr/sbin/nft delete table inet jammy_fw
 
           [Install]
           WantedBy=multi-user.target
