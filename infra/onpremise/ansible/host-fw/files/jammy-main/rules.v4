@@ -24,7 +24,6 @@ COMMIT
 -A JAMMY-FWD -d 10.11.0.0/16 -i bond0.10 -j DROP
 -A JAMMY-FWD -d 10.11.0.0/16 -i bond0.20 -j DROP
 -A JAMMY-FWD -i br-+ -j ACCEPT
--A JAMMY-FWD -d 10.11.0.0/16 -i wlxb0386ce149ae -j DROP
 -A JAMMY-FWD -s 10.11.20.0/23 -d 10.11.0.0/16 -i bond0.30 -j ACCEPT
 -A JAMMY-FWD -s 10.11.30.0/23 -d 10.11.0.0/16 -i bond0.30 -j ACCEPT
 -A JAMMY-FWD -d 10.11.0.0/16 -i bond0.30 -j DROP
