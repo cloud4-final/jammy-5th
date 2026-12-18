@@ -19,3 +19,39 @@ table inet jammy_host_mss {
         iifname { {{ host_fw_mss_ifaces | map('to_json') | join(', ') }} } tcp flags syn tcp option maxseg size set {{ host_fw_mss }}
     }
 }
+
+# 전달(forward) 흐름을 종류별로 세기만 한다 (12/18). 모든 줄이 accept, 막는 줄 없음.
+# 차단은 팀 시험이 끝난 뒤 별도 PR로 (맨 끝 other 숫자를 보고 정함).
+# iptables(JAMMY-FWD, wg PostUp)·Tailscale 규칙은 그대로 두고 이 표는 그 뒤(priority filter + 10)에서 돈다.
+table inet jammy_fw
+delete table inet jammy_fw
+table inet jammy_fw {
+    chain forward {
+        type filter hook forward priority filter + 10; policy accept;
+        ct state established,related counter accept comment "established"
+        meta nfproto ipv6 counter accept comment "ipv6"
+{% if inventory_hostname in groups['onprem_a'] %}
+        iifname "bond0.30" ip saddr 10.11.0.0/16 ip daddr 10.11.0.0/16 counter accept comment "vlan30-vm"
+{% else %}
+        iifname "enp2s0" ip saddr 10.21.0.0/16 ip daddr 10.21.0.0/16 counter accept comment "b-lan-vm"
+{% endif %}
+        iifname { {{ host_fw_lan_ifaces | map('to_json') | join(', ') }} } ip daddr {{ host_fw_src_cidr }} counter accept comment "lan-to-vm"
+        iifname "br-*" counter accept comment "from-vm"
+{% if inventory_hostname != 'jammy-a2' %}
+        iifname "wg2" ip daddr {{ host_fw_src_cidr }} tcp dport { 443, 5432, 7422 } counter accept comment "wg2"
+        iifname "wg2" ip daddr {{ host_fw_src_cidr }} ip protocol icmp counter accept comment "wg2-icmp"
+{% endif %}
+        iifname "tailscale0" tcp dport { 22, 5432, 7422 } counter accept comment "tailscale"
+        iifname "tailscale0" ip protocol icmp counter accept comment "tailscale-icmp"
+{% if inventory_hostname == 'jammy-main' %}
+        iifname "wg-d1" ip daddr 10.11.11.5 tcp dport 443 counter accept comment "wg-d1-garage"
+        iifname "wg-d1" ip daddr 10.11.11.5 ip protocol icmp counter accept comment "wg-d1-icmp"
+{% endif %}
+{% if inventory_hostname == 'jammy-b2' %}
+        iifname "wg-in-b2" ip daddr 10.21.20.2 tcp dport { 31801, 31802 } counter accept comment "wg-in-b2"
+        iifname "wg-in-b2" ip protocol icmp counter accept comment "wg-in-b2-icmp"
+{% endif %}
+        iifname "wg-aws" counter accept comment "wg-aws"
+        counter comment "other"
+    }
+}
