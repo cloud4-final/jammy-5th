@@ -1,0 +1,2 @@
+TEXTFILE_DIR=/var/lib/node_exporter/textfile
+JAMMY_ROUTER_PROBE_TARGETS="jammy-r3,enp2s0,192.168.30.1"
