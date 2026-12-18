@@ -18,3 +18,20 @@
 
     ansible-playbook -i 'jammy-a1,app-a1,' add-lan-nic.yml -e @vms/jammy-a1/app-a1.yml -e confirm_nic_add=true -K
     ansible-playbook -i 'jammy-a2,app-a2,' add-lan-nic.yml -e @vms/jammy-a2/app-a2.yml -e confirm_nic_add=true -K
+
+## wg-in 입구 표 (apply-wgin-fw.yml, 12/18 추가)
+
+다정 jammy-load(10.100.7.1)에서 wg-in 터널로 들어오는 계량 입구. 서버에 손으로 깔았던 것을 그대로 옮겼다 (md5 같음).
+
+| VM | 터널 | 입구 주소 | 표시(mark)·경로표 | 받는 포트 |
+|---|---|---|---|---|
+| app-a1 | wg-in1 (UDP 51820) | 10.100.7.10 | 0x71 · table 71 | 31801 |
+| app-a2 | wg-in2 (UDP 51821) | 10.100.7.20 | 0x72 · table 72 | 31802 |
+
+- `inet jammy_wgin` 표: 새 연결에 표시를 붙여 응답이 들어온 wg-in으로 나가게 하고, 포트·ICMP·그 밖을 카운터로 센다. 차단은 하지 않는다. MSS 1240 고정
+- wg-in 설정 파일은 키 때문에 배포하지 않는다. 사본은 `../../hosts/app-a1/wireguard/`, `../../hosts/app-a2/wireguard/`
+
+미리보기 → 적용 (한 대씩):
+
+    ansible-playbook -i 'app-a1,' apply-wgin-fw.yml -e @vms/jammy-a1/app-a1.yml -K --check --diff
+    ansible-playbook -i 'app-a1,' apply-wgin-fw.yml -e @vms/jammy-a1/app-a1.yml -K -e confirm_wgin_fw=true
