@@ -18,6 +18,10 @@
     host_fw_src_cidr: "{{ '10.11.0.0/16' if inventory_hostname in groups['onprem_a'] else '10.21.0.0/16' }}"
     host_fw_mss_ifaces: "{{ ['wg2', 'wg-aws', 'wg-d1'] if inventory_hostname == 'jammy-main' else ['wg2', 'wg-aws'] }}"
     host_fw_mss: 1240
+    # rules.v4 (iptables JAMMY-FWD·NAT): 부팅 때 netfilter-persistent가 읽는 파일. 서버 파일을 글자 그대로 옮겨 둔 사본.
+    # 파일만 배포하고 reload·iptables-restore는 하지 않는다 (실행 중 규칙은 안 바뀜, 다음 부팅부터 반영).
+    # 권한은 서버와 같게: A 3대 640, B 2대 644 (12/15 확인)
+    host_fw_rules_v4_mode: "{{ '0640' if inventory_hostname in groups['onprem_a'] else '0644' }}"
   tasks:
     - name: 실행 잠금 확인 (--check 는 잠금 없이 미리보기 가능)
       ansible.builtin.assert:
@@ -52,6 +56,15 @@
         mode: "0644"
         validate: nft -c -f %s
       register: fw_file
+
+    - name: iptables rules.v4 (부팅 때만 반영, reload 없음)
+      ansible.builtin.copy:
+        src: "files/{{ inventory_hostname }}/rules.v4"
+        dest: /etc/iptables/rules.v4
+        owner: root
+        group: root
+        mode: "{{ host_fw_rules_v4_mode }}"
+        validate: iptables-restore --test %s
 
     - name: 서비스 파일
       ansible.builtin.copy:
