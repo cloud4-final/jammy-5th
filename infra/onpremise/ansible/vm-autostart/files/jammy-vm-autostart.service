@@ -1,0 +1,9 @@
+[Unit]
+Description=JAMMY VM autostart check (writes node-exporter textfile)
+After=libvirtd.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/jammy-vm-autostart
+ExecStart=/usr/local/sbin/jammy-vm-autostart-check.sh
+TimeoutStartSec=60s
