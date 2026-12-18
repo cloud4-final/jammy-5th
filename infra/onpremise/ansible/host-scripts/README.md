@@ -6,7 +6,7 @@
 |---|---|---|---|
 | gw-failover | main, a1, a2 | `/usr/local/sbin/jammy-gw-failover.sh`, `jammy-gw-failover.service`, `/etc/default/jammy-gw-failover` | 공유기 1이 죽으면 기본 경로를 공유기 2로 (5초×3) |
 | wg2-failover | main, a1, b1, b2 | `/usr/local/sbin/jammy-wg2-failover.sh`, `jammy-wg2-failover.service`, `/etc/default/jammy-wg2-failover` | 거점 간 wg2가 죽으면 Tailscale로 |
-| router-probe | a1 | `/usr/local/libexec/jammy-router-probe`, `.service`, `.timer`, `/etc/default/jammy-router-probe` | 공유기 응답을 20초마다 지표로 |
+| router-probe | a1, b1, b2 | `/usr/local/libexec/jammy-router-probe`, `.service`, `.timer`, `/etc/default/jammy-router-probe` | 공유기 응답을 20초마다 지표로 |
 | plant-failover | main, a1, a2 | `/usr/local/sbin/jammy-plant-route-failover.sh`, `jammy-plant-route-failover.service`, `/etc/default/jammy-plant-route-failover` | 발전소 VIP 10.99.0.30 경로: 공유기 1 쪽(metric 100)이 죽으면 공유기 2 쪽(metric 200)만 남김 (5초×3, 복귀는 60초 정상+120초 유지). 경로 2줄은 이 스크립트가 만듦. 12/18 서버에서 가져옴 |
 | b1-relay | b1 | `/usr/local/sbin/b1-pgbackrest-relay.sh`, `.service`, `.timer` | db-b1 백업 지표를 본체 지표로 중계 |
 

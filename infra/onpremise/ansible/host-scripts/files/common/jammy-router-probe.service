@@ -3,6 +3,7 @@ Description=Collect site A router reachability for Node Exporter
 
 [Service]
 Type=oneshot
+Environment=TEXTFILE_DIR=/var/lib/prometheus/node-exporter
 EnvironmentFile=/etc/default/jammy-router-probe
-ExecStart=/usr/local/libexec/jammy-router-probe /var/lib/prometheus/node-exporter/jammy-router-probe.prom $JAMMY_ROUTER_PROBE_TARGETS
+ExecStart=/usr/local/libexec/jammy-router-probe ${TEXTFILE_DIR}/jammy-router-probe.prom $JAMMY_ROUTER_PROBE_TARGETS
 TimeoutStartSec=10s

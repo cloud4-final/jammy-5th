@@ -17,8 +17,8 @@
       jammy-main: [gw-failover, wg2-failover, nic-ring, plant-failover]
       jammy-a1: [gw-failover, wg2-failover, router-probe, plant-failover]
       jammy-a2: [gw-failover, plant-failover]
-      jammy-b1: [wg2-failover, b1-relay]
-      jammy-b2: [wg2-failover]
+      jammy-b1: [wg2-failover, b1-relay, router-probe]
+      jammy-b2: [wg2-failover, router-probe]
     # 켜는 순간 랜이 끊기는 서비스: 플레이북은 enable만, 실행은 부팅 때만
     host_scripts_nostart: [nic-ring]
     host_scripts_unit:
