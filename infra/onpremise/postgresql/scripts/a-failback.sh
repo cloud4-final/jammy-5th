@@ -26,6 +26,7 @@ SAFETY_TOOL=${SAFETY_TOOL:-}      # DR 안전 점검 도구 (정해지면 경로
 FLUX_STATE=${FLUX_STATE:-$HOME/dr-evidence}   # 스크립트가 멈춘 Flux 객체 목록 (b2-promote와 같이 씀)
 SEAL_PROFILE=${SEAL_PROFILE:-solar}
 SEAL_OWNER=${SEAL_OWNER:-ingest-b}   # 봉인 대상 = 멈춘 B 수신기의 INSTANCE_ID
+A_REQUIRED=${A_REQUIRED:-"jammy-platform-dispatcher jammy-platform-processor jammy-platform-ingest-a1 jammy-platform-ingest-a2 jammy-platform-instruction-api"}   # flux-resume 때 1개 이상 준비돼야 하는 A 앱
 MAX_LAG=${MAX_LAG:-16777216}   # db-main이 db-b2보다 이만큼(바이트) 이상 뒤처지면 복귀 안 함
 mkdir -p "$STATE"
 LOG="$STATE/$MODE-$(date +%Y%m%d-%H%M%S)$([ $DRY = 1 ] && echo -dry || true).txt"
@@ -71,6 +72,18 @@ flux_suspend() { # A|B, kxa|kxb
   done <<<"$list"
   list=$(flux_list "$kx") || return 1
   ! grep -q ' false$' <<<"$list"
+}
+# 멈춘 뒤에도 이미 시작된 적용(Helm upgrade 등)은 끝까지 감. 그게 끝나야 앱 개수를 바꿔도 되돌려지지 않음
+flux_settle() { # A|B, kxa|kxb → 진행 중인 적용이 없을 때까지 최대 300초
+  local site=$1 kx=$2 busy i
+  for i in $(seq 1 60); do
+    busy=$($kx get helmreleases.helm.toolkit.fluxcd.io,kustomizations.kustomize.toolkit.fluxcd.io -A -o json 2>/dev/null \
+      | jq -r '.items[] | select(any(.status.conditions[]?; (.type=="Reconciling" and .status=="True") or (.type=="Ready" and .status=="Unknown"))) | "\(.kind)/\(.metadata.namespace)/\(.metadata.name)"' 2>/dev/null) || busy="조회 실패"
+    [ -z "$busy" ] && { echo "$site Flux: 진행 중인 적용 없음"; return 0; }
+    [ "$i" = 1 ] && echo "$site Flux 적용 진행 중, 끝날 때까지 기다림: $(tr '\n' ' ' <<<"$busy")"
+    sleep 5
+  done
+  echo "$site Flux 적용이 5분 넘게 안 끝남: $(tr '\n' ' ' <<<"$busy")"; return 1
 }
 safety_check() { # 단계 이름
   if [ -z "$SAFETY_TOOL" ]; then echo "안전 점검 도구: 아직 연결 안 됨, 건너뜀 ($1)"; return 0; fi
@@ -211,6 +224,16 @@ if [ "$MODE" = flux-resume ]; then
   echo "A 앱(원하는/준비): $(ka get deploy --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas,OK:.status.readyReplicas 2>/dev/null | awk '{printf "%s=%s/%s ", $1, $2, ($3=="<none>"?0:$3)}' || echo 조회실패)"
   echo "B 앱(원하는/준비): $(kb get deploy --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas,OK:.status.readyReplicas 2>/dev/null | awk '{printf "%s=%s/%s ", $1, $2, ($3=="<none>"?0:$3)}' || echo 조회실패)"
   notready=$(ka get deploy --no-headers -o custom-columns=R:.spec.replicas,OK:.status.readyReplicas 2>/dev/null | awk '{ok=($2=="<none>"?0:$2); if ($1!=ok) n++} END{print n+0}' || echo 조회실패)
+  # 0/0도 "준비됨"으로 세지 않도록: 필수 앱은 1개 이상 준비, 복귀 때 보관한 개수가 있으면 그 개수와 같아야 함
+  acur=$(ka get deploy --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas,OK:.status.readyReplicas 2>/dev/null || echo 조회실패)
+  asaved=$(ls -t "$STATE"/a-replicas.done-*.txt "$STATE"/a-replicas.txt 2>/dev/null | head -1 || true)
+  abad=$(awk -v req="$A_REQUIRED" 'BEGIN{n=split(req,q," "); for(i=1;i<=n;i++) need[q[i]]=1}
+    FILENAME!="-" {want[$1]=$2; next}
+    {ok=($3=="<none>"?0:$3); cur[$1]=ok
+     if (($1 in need) && ok<1) bad=bad" "$1"=0개"
+     if (($1 in want) && (want[$1]!=$2 || ok!=want[$1])) bad=bad" "$1"="$2"/"ok"(보관 "want[$1]")"}
+    END{for (k in need) if (!(k in cur)) bad=bad" "k"=없음"; print (bad==""?"없음":bad)}' "${asaved:-/dev/null}" - <<<"$acur")
+  echo "A 필수 앱(${A_REQUIRED// /,}) 0개 또는 보관 개수와 다른 앱: $abad (기준 파일: ${asaved:-없음})"
   boff=$(kb get deploy jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b --no-headers -o custom-columns=R:.spec.replicas 2>/dev/null | awk '$1!=0{n++} END{print n+0}' || echo 조회실패)
   echo "A 준비 안 된 앱: $notready, B에서 0이 아닌 dispatcher·processor·archiver-b: $boff"
   for site in A B; do
@@ -220,32 +243,50 @@ if [ "$MODE" = flux-resume ]; then
   ok=t
   [ "$m" = f ] || ok=f
   for a in db_a1 db_a2 db_b2; do grep -q "$a=streaming" <<<"$reps" || ok=f; done
-  [ "$notready" = 0 ] && [ "$boff" = 0 ] || ok=f
+  [ "$notready" = 0 ] && [ "$boff" = 0 ] && [ "$abad" = 없음 ] || ok=f
   if [ $DRY = 1 ]; then
-    plan "위 확인이 모두 맞으면 승인 'Flux 재개' 뒤 목록의 HelmRelease → Kustomization 순서로 다시 켜고 Ready 확인 (지금 판정: $([ $ok = t ] && echo 통과 || echo 불통과))"
+    plan "위 확인이 모두 맞으면 승인 'Flux 재개' 뒤 목록의 HelmRelease → Kustomization 순서로 다시 켜고, 재개 뒤 새로 적용된 Ready만 인정 (하나라도 실패하면 종료 코드 1) (지금 판정: $([ $ok = t ] && echo 통과 || echo 불통과))"
     echo; echo "미리보기 끝. 바뀐 것 없음. 기록: $LOG"; exit 0
   fi
   [ $ok = t ] || die "앱 개수나 복제가 아직 맞지 않음. Flux는 멈춘 그대로"
   step "1 사람 승인"; approve "Flux 재개"
   step "2 Flux 다시 켜기"
+  # 멈춰 있던 객체에는 예전 Ready=True가 그대로 남아 있음. 그래서 Ready만 보면 안 됨:
+  # 재개 뒤 새 적용 요청(requestedAt)을 넣고, Flux가 그 요청과 새 generation을 처리했다고 기록한 뒤의 Ready만 믿음
+  token=$(date -u +%Y-%m-%dT%H:%M:%SZ)-resume
+  fail=0
   for site in A B; do
     f="$FLUX_STATE/flux-suspended-$site.txt"; kx=kxa; [ $site = B ] && kx=kxb
     [ -s "$f" ] || { echo "$site: 스크립트가 멈춘 Flux 없음"; continue; }
-    sort -u "$f" | sort -k1,1 | while read -r k ns n; do
-      $kx -n "$ns" patch "$k" "$n" --type=merge -p '{"spec":{"suspend":false}}' >/dev/null && echo "$site 재개: $k $ns/$n" || echo "경고: $site $k $ns/$n 재개 실패"
+    mapfile -t objs < <(sort -u "$f" | sort -k1,1)   # helmreleases가 kustomizations보다 앞
+    for o in "${objs[@]}"; do
+      read -r k ns n <<<"$o"
+      if $kx -n "$ns" patch "$k" "$n" --type=merge -p '{"spec":{"suspend":false}}' >/dev/null \
+         && $kx -n "$ns" annotate "$k" "$n" --overwrite "reconcile.fluxcd.io/requestedAt=$token" >/dev/null; then
+        echo "$site 재개: $k $ns/$n"
+      else
+        echo "실패: $site $k $ns/$n 재개 안 됨"; fail=1
+      fi
     done
-    nr=x; for i in $(seq 1 60); do
-      nr=0
-      while read -r k ns n; do
-        r=$($kx -n "$ns" get "$k" "$n" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo ?)
-        [ "$r" = True ] || nr=$((nr + 1))
-      done < <(sort -u "$f")
-      [ "$nr" = 0 ] && break; sleep 5
+    bad=""
+    for i in $(seq 1 60); do
+      bad=""
+      for o in "${objs[@]}"; do
+        read -r k ns n <<<"$o"
+        st=$($kx -n "$ns" get "$k" "$n" -o json 2>/dev/null | jq -r --arg t "$token" '
+          if .spec.suspend == true then "멈춤"
+          elif (.status.observedGeneration // -1) != .metadata.generation then "새 설정 처리 전"
+          elif (.status.lastHandledReconcileAt // "") != $t then "재개 요청 처리 전"
+          elif ([.status.conditions[]? | select(.type=="Ready") | .status][0] // "") != "True" then "Ready 아님"
+          else "ok" end' 2>/dev/null || echo "조회 실패")
+        [ "$st" = ok ] || bad="$bad $n($st)"
+      done
+      [ -z "$bad" ] && break; sleep 5
     done
-    if [ "$nr" = 0 ]; then
-      echo "$site Flux 모두 Ready"; mv "$f" "${f%.txt}.done-$(date +%m%d-%H%M).txt"
+    if [ -z "$bad" ]; then
+      echo "$site Flux 모두 Ready (재개 뒤 새로 적용된 것 확인)"; mv "$f" "${f%.txt}.done-$(date +%m%d-%H%M).txt"
     else
-      echo "경고: $site Flux $nr개가 5분 안에 Ready가 안 됨. 목록 $f 그대로 둠"
+      echo "실패: $site Flux 5분 안에 준비 안 됨:$bad. 목록 $f 그대로 둠"; fail=1
     fi
     $kx get kustomizations.kustomize.toolkit.fluxcd.io -A --no-headers -o custom-columns=N:.metadata.name,REV:.status.lastAppliedRevision 2>/dev/null | sed "s/^/  $site Git 반영: /" || true
   done
@@ -253,6 +294,7 @@ if [ "$MODE" = flux-resume ]; then
   echo "Flux: A $(flux_summary kxa), B $(flux_summary kxb)"
   echo "확인 남음: 앱 개수가 Git 값과 같은지 (Flux가 바꾼 앱이 있으면 위 개수와 비교)"
   echo "전체 걸린 시간: $(( $(date +%s) - T0 ))초, 기록: $LOG"
+  [ "$fail" = 0 ] || die "Flux 재개가 다 끝나지 않음 (위 '실패' 줄 확인). 고친 뒤 '$0 flux-resume' 다시 실행"
   exit 0
 fi
 
@@ -271,7 +313,7 @@ if [ "$MODE" = rejoin ]; then
   if [ $DRY = 1 ]; then
     step "1~4 (미리보기)"
     plan "승인 'A 붙이기'"
-    plan "A Flux 멈춤 (지금 $(flux_summary kxa)). 못 멈추면 A 앱을 줄이지 않고 멈춤"
+    plan "A Flux 멈춤 (지금 $(flux_summary kxa)), 진행 중인 적용이 끝날 때까지 기다림. 못 멈추거나 안 끝나면 A 앱을 줄이지 않고 멈춤"
     plan "A 앱 개수를 $STATE/a-replicas.txt에 적고 모두 0으로, db-main·a1·a2 PostgreSQL 멈춤"
     plan "db-main에만 있던 데이터 범위 기록, db-main 폴더를 옆에 복사해 둠, 세 대의 접속 설정 파일 보관"
     plan "AWS(repo3)에서 세 대를 바뀐 부분만 다시 받음(--delta, 복제본으로)"
@@ -283,6 +325,7 @@ if [ "$MODE" = rejoin ]; then
   step "2 A 조용히 시키기"
   # Flux가 켜져 있으면 줄인 A 앱을 Git 값으로 다시 켤 수 있음 → 반드시 먼저 멈춤
   flux_suspend A kxa || die "A Flux 멈춤 실패. A 앱은 그대로 (cp-a1에서 Flux 상태 확인)"
+  flux_settle A kxa || die "A Flux 적용이 안 끝남. A 앱은 그대로 (끝난 뒤 다시 실행)"
   echo "A Flux 멈춤: $(flux_summary kxa)"
   [ -s "$STATE/a-replicas.txt" ] || ka get deploy --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/a-replicas.txt"
   echo "A 앱 원래 개수 보관: $STATE/a-replicas.txt"
@@ -343,7 +386,7 @@ fi
 if [ $DRY = 1 ]; then
   step "1~8 (미리보기)"
   plan "승인 'A로 복귀' 1번, 이후 자동 진행 (단계 실패 시 멈춤)"
-  plan "A·B Flux가 모두 멈췄는지 확인, 안 멈춘 것은 멈춤 (못 멈추면 여기서 멈춤)"
+  plan "A·B Flux가 모두 멈췄는지 확인, 안 멈춘 것은 멈춤, 진행 중인 적용이 끝날 때까지 기다림 (못 멈추거나 5분 넘으면 여기서 멈춤)"
   plan "안전 점검 도구 (${SAFETY_TOOL:-아직 연결 안 됨, 건너뜀})"
   plan "B 입구 닫기: ingest-b 0, Pod 0개 확인 (최대 60초)"
   plan "raw-b processor 남은 것 0 확인 (최대 60초). 0이 아니면 lease 전환 안 하고 ingest-b 원래대로"
@@ -369,6 +412,8 @@ step "1 사람 승인"; approve "A로 복귀"
 step "1b Flux 멈춤 확인"
 flux_suspend A kxa || die "A Flux 멈춤 실패 (아무것도 안 바뀜)"
 flux_suspend B kxb || die "B Flux 멈춤 실패 (아무것도 안 바뀜)"
+flux_settle A kxa || die "A Flux 적용이 안 끝남 (아무것도 안 바뀜)"
+flux_settle B kxb || die "B Flux 적용이 안 끝남 (아무것도 안 바뀜)"
 echo "Flux: A $(flux_summary kxa), B $(flux_summary kxb)"
 safety_check before-failback
 SEAL_RESULT="안 함 (lease가 이미 A였음)"

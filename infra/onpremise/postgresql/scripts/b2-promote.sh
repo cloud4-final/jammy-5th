@@ -81,6 +81,18 @@ flux_suspend() { # A|B, kxa|kxb
   list=$(flux_list "$kx") || return 1
   ! grep -q ' false$' <<<"$list"
 }
+# 멈춘 뒤에도 이미 시작된 적용(Helm upgrade 등)은 끝까지 감. 그게 끝나야 앱 개수를 바꿔도 되돌려지지 않음
+flux_settle() { # A|B, kxa|kxb → 진행 중인 적용이 없을 때까지 최대 300초
+  local site=$1 kx=$2 busy i
+  for i in $(seq 1 60); do
+    busy=$($kx get helmreleases.helm.toolkit.fluxcd.io,kustomizations.kustomize.toolkit.fluxcd.io -A -o json 2>/dev/null \
+      | jq -r '.items[] | select(any(.status.conditions[]?; (.type=="Reconciling" and .status=="True") or (.type=="Ready" and .status=="Unknown"))) | "\(.kind)/\(.metadata.namespace)/\(.metadata.name)"' 2>/dev/null) || busy="조회 실패"
+    [ -z "$busy" ] && { echo "$site Flux: 진행 중인 적용 없음"; return 0; }
+    [ "$i" = 1 ] && echo "$site Flux 적용 진행 중, 끝날 때까지 기다림: $(tr '\n' ' ' <<<"$busy")"
+    sleep 5
+  done
+  echo "$site Flux 적용이 5분 넘게 안 끝남: $(tr '\n' ' ' <<<"$busy")"; return 1
+}
 safety_check() { # 단계 이름
   if [ -z "$SAFETY_TOOL" ]; then echo "안전 점검 도구: 아직 연결 안 됨, 건너뜀 ($1)"; return 0; fi
   echo "안전 점검 ($1): $SAFETY_TOOL"
@@ -127,7 +139,7 @@ fi
 if [ $DRY = 1 ]; then
   step "1~7 (미리보기)"
   plan "사람 승인: 'B로 승격' 입력"
-  plan "B Flux 멈춤(Kustomization·HelmRelease, 못 멈추면 여기서 멈춤), A Flux는 닿으면 멈춤"
+  plan "B Flux 멈춤(Kustomization·HelmRelease)과 이미 시작된 적용이 끝날 때까지 기다림(최대 5분, 못 멈추거나 안 끝나면 여기서 멈춤), A Flux는 닿으면 멈춤"
   plan "안전 점검 도구 (${SAFETY_TOOL:-아직 연결 안 됨, 건너뜀})"
   plan "lease 인수: holder A→B, epoch $L_EPOCH→$((L_EPOCH + 1)) (operator MFA)"
   plan "db-b2 승격(pg_promote), 쓰기 확인, 복제 설정 지우기"
@@ -144,7 +156,8 @@ read -r -p '정말 B로 넘기려면 "B로 승격" 이라고 입력: ' ans </dev
 step "1b Flux 멈춤"
 flux_suspend B kxb || die "B Flux 멈춤 실패 (lease·DB는 아직 안 바뀜). cp-b2에서 Flux 객체 상태 확인"
 echo "B Flux 멈춤: $(flux_summary kxb)"
-if flux_suspend A kxa 2>/dev/null; then FLUX_A="멈춤"; else FLUX_A="못 멈춤 (A 안 닿음, rejoin 때 멈춤)"; fi
+flux_settle B kxb || die "B Flux 적용이 안 끝남 (lease·DB는 아직 안 바뀜). 끝난 뒤 다시 실행"
+if flux_suspend A kxa 2>/dev/null; then FLUX_A="멈춤"; flux_settle A kxa || FLUX_A="멈춤 (적용 진행 중이었음, rejoin 전에 확인)"; else FLUX_A="못 멈춤 (A 안 닿음, rejoin 때 멈춤)"; fi
 echo "A Flux: $FLUX_A"
 echo "멈춘 목록: $FLUX_STATE/flux-suspended-{A,B}.txt (A 복귀 뒤 a-failback.sh flux-resume으로 다시 켬)"
 safety_check before-takeover
