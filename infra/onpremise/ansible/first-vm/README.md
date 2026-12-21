@@ -26,10 +26,10 @@ KVM·libvirt 기기에서 Ubuntu cloud image와 cloud-init으로 VM을 만드는
 
 | 기기 | VM | CPU / 메모리 | 추가 디스크 | 비고 |
 |---|---|---|---|---|
-| jammy-main | cp-main, app-main, js-main, db-main, s3-main | 2/4G, 4/12G, 2/12G, 4/12G, 2/4G | js-main: js, db-main: pg-data, s3-main: s3-test | |
-| jammy-a1 | cp-a1, app-a1, js-a1, db-a1 | 2/4G, 4/6G, 2/8G, 4/10G | app-a1: buffer, js-a1: js, db-a1: pg-data | app-a1 LAN NIC는 vm-lan-nic |
-| jammy-a2 | cp-a2, app-a2, js-a2, db-a2 | 2/4G, 4/6G, 2/8G, 4/10G | app-a2: buffer, js-a2: js, db-a2: pg-data | app-a2 LAN NIC는 vm-lan-nic |
-| jammy-b1 | app-b1, js-b1, db-b1 | 6/14G, 2/4G, 2/6G | js-b1: js, db-b1: pg-data | |
+| jammy-main | cp-main, app-main, js-main, db-main, s3-main, infra-main | 2/4G, 4/12G, 2/12G, 4/12G, 2/4G, 2/4G | js-main: js, db-main: pg-data, s3-main: s3-test | |
+| jammy-a1 | cp-a1, app-a1, js-a1, db-a1, infra-a1 | 2/4G, 4/6G, 2/8G, 2/8G, 2/3G | app-a1: buffer, js-a1: js, db-a1: pg-data | app-a1 LAN NIC는 vm-lan-nic |
+| jammy-a2 | cp-a2, app-a2, js-a2, db-a2, infra-a2 | 2/4G, 4/6G, 2/8G, 2/8G, 2/3G | app-a2: buffer, js-a2: js, db-a2: pg-data | app-a2 LAN NIC는 vm-lan-nic |
+| jammy-b1 | app-b1, js-b1, db-b1, infra-b1 | 6/14G, 2/4G, 2/6G, 2/4G | js-b1: js, db-b1: pg-data | |
 | jammy-b2 | cp-b2, app-b2, db-b2, js-b2 | 2/4G, 4/8G, 4/12G, 2/4G | db-b2: pg-data, js-b2: buffer | js-b2는 평소 꺼 둠 |
 
 이름만 바꾼 기존 VM(cp-main, app-main, js-main, db-main, cp-a1, app-a1, db-a1, cp-a2, app-a2)은 디스크·seed 파일이 옛 이름이라 `vm_file_name`에 옛 이름을 적었습니다.
