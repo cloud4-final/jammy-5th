@@ -26,7 +26,7 @@ SAFETY_TOOL=${SAFETY_TOOL:-}      # DR 안전 점검 도구 (정해지면 경로
 FLUX_STATE=${FLUX_STATE:-$HOME/dr-evidence}   # 스크립트가 멈춘 Flux 객체 목록 (b2-promote와 같이 씀)
 SEAL_PROFILE=${SEAL_PROFILE:-solar}
 SEAL_OWNER=${SEAL_OWNER:-ingest-b}   # 봉인 대상 = 멈춘 B 수신기의 INSTANCE_ID
-SEAL_RAW_INDEX=${SEAL_RAW_INDEX:-}
+SEAL_PROOF_PROVIDER=${SEAL_PROOF_PROVIDER:-}
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 A_REQUIRED=${A_REQUIRED:-"jammy-platform-dispatcher jammy-platform-processor jammy-platform-ingest-a1 jammy-platform-ingest-a2 jammy-platform-instruction-api"}   # flux-resume 때 1개 이상 준비돼야 하는 A 앱
 MAX_LAG=${MAX_LAG:-16777216}   # db-main이 db-b2보다 이만큼(바이트) 이상 뒤처지면 복귀 안 함
@@ -155,10 +155,6 @@ wait_stream() { # 받는 서버, 기다릴 초
 }
 
 # ---------- B 마지막 시간 봉인 ----------
-seal_seq_bounds() { # hour, stream first/last, DB rows/hash
-  [ -n "$SEAL_RAW_INDEX" ] && [ -f "$SEAL_RAW_INDEX" ] || return 1
-  python3 "$SCRIPT_DIR/seal-seq-bounds.py" "$SEAL_RAW_INDEX" "$1" "$SEAL_OWNER" "$SEAL_PROFILE" "$2" "$3" "$4" "$5"
-}
 # 보관기 설정(이미지·환경·인증)을 그대로 복사한 일회성 Job으로 archiver seal 실행. 성공이면 0
 seal_job() { # 시간, 근거 파일
   local hour=$1 ev=$2 name dep spec i st out
@@ -186,9 +182,14 @@ seal_job() { # 시간, 근거 파일
   kb delete configmap "$name" >/dev/null 2>&1 || true
   case "$st" in 1/*) grep -qE '"created":(true|false)' <<<"$out";; *) return 1;; esac
 }
-# 순서: 보관 대기 0 → archiver-b 끄기 → db-b2에서 근거 만들기 → 봉인. 어떤 실패도 복귀를 멈추지 않음 (SEAL_RESULT에 남김)
-seal_last_hour() { # 복귀 이름, lease epoch, B 입구가 사라진 시각(UTC)
-  local fid=$1 epoch=$2 gone=$3 ap='?' i left hour ids rows hash last bounds first final ev stream low pods
+# B 수신 종료 뒤 JetStream과 AWS를 읽는 현장 검증기가 회차별 근거를 제공한다.
+# 검증이나 봉인 실패는 미완료로 남기고 복귀 자체는 계속한다.
+seal_last_hour() {
+  local fid=$1 epoch=$2 gone=$3 ap='?' i left hour first last ev stream proof answer pods
+  if [ -z "$SEAL_PROOF_PROVIDER" ] || [ ! -x "$SEAL_PROOF_PROVIDER" ]; then
+    SEAL_RESULT="봉인 미완료: 승인된 읽기 전용 raw-b/AWS 검증기 미설정"
+    return 1
+  fi
   for i in $(seq 1 24); do ap=$(js_pending archiver); [ "$ap" = 0 ] && break; sleep 5; done
   if [ "$ap" != 0 ]; then SEAL_RESULT="봉인 미완료: B 보관 대기 $ap (2분 안에 안 비워짐)"; return 1; fi
   kb scale deploy jammy-platform-archiver-b --replicas=0 >/dev/null || { SEAL_RESULT="봉인 미완료: archiver-b 끄기 실패"; return 1; }
@@ -202,26 +203,24 @@ seal_last_hour() { # 복귀 이름, lease epoch, B 입구가 사라진 시각(UT
   done
   [ "$left" = 0 ] || { SEAL_RESULT="봉인 미완료: archiver-b Pod가 안 사라짐"; return 1; }
   echo "B 보관 대기 0, archiver-b 멈춤"
-  hour=$(pq db-b2 "select coalesce(to_char(date_trunc('hour', max(event_time) at time zone 'UTC'), 'YYYY-MM-DD\"T\"HH24:00:00\"Z\"'), '') from jammy.raw_events where ingest_id='$SEAL_OWNER' and profile='$SEAL_PROFILE' and received_at > now() - interval '3 days'") || hour=""
-  [ -n "$hour" ] || { SEAL_RESULT="봉인 미완료: db-b2에서 $SEAL_OWNER 계량을 못 찾음"; return 1; }
-  ids=$(pq db-b2 "select distinct event_id from jammy.raw_events where ingest_id='$SEAL_OWNER' and profile='$SEAL_PROFILE' and event_time >= '$hour'::timestamptz and event_time < '$hour'::timestamptz + interval '1 hour'" | LC_ALL=C sort) || ids=""
-  rows=$(grep -c . <<<"$ids" || true)
-  hash=$(printf '%s\n' "$ids" | sha256sum | awk '{print $1}')
   stream=$(js_stream_bounds) || { SEAL_RESULT="봉인 미완료: raw-b 범위 조회 실패"; return 1; }
-  read -r low last <<<"$stream"
-  ev="$STATE/seal-evidence-$fid.json"
-  if ! bounds=$(seal_seq_bounds "$hour" "$low" "$last" "$rows" "$hash"); then
-    SEAL_RESULT="봉인 미완료: 지정한 인덱스에서 이 시간의 DB 행과 순번 범위를 증명하지 못함"
+  read -r first last <<<"$stream"
+  proof=$(mktemp "$STATE/seal-proof-$fid.XXXXXXXX") || return 1
+  if ! timeout 90 "$SEAL_PROOF_PROVIDER" "$fid" "$epoch" "$gone" "$SEAL_OWNER" "$SEAL_PROFILE" "$first" "$last" > "$proof"; then
+    SEAL_RESULT="봉인 미완료: raw-b/AWS 원본 근거 수집 실패"
     return 1
   fi
-  read -r first final <<<"$bounds"
+  if ! answer=$(python3 "$SCRIPT_DIR/check-jetstream-seal-proof.py" "$proof" --closeout \
+      "$fid" "$epoch" "$gone" "$SEAL_OWNER" "$SEAL_PROFILE" "$first" "$last"); then
+    SEAL_RESULT="봉인 미완료: 이번 복귀의 raw-b/AWS 근거 불일치"
+    return 1
+  fi
   [ "$(js_stream_bounds)" = "$stream" ] || { SEAL_RESULT="봉인 미완료: 대조 중 raw-b 범위 변경"; return 1; }
-  jq -n --arg fid "$fid" --argjson epoch "$epoch" --arg gone "$gone" --argjson last "$last" \
-    --argjson first "$first" --argjson final "$final" --argjson rows "$rows" --arg hash "$hash" \
-    '{failback_id:$fid, lease_epoch:$epoch, ingest_gone_at:$gone, stream:"raw-b", stream_last_seq:$last,
-      first_seq:$first, final_seq:$final, rows:$rows, event_ids_sha256:$hash}' > "$ev" || { SEAL_RESULT="봉인 미완료: 근거 파일 만들기 실패"; return 1; }
-  echo "봉인 근거: $ev (시간 $hour UTC, $rows행, 마지막 순번 ${last:-?})"
-  if seal_job "$hour" "$ev"; then SEAL_RESULT="봉인 완료 ($hour UTC, $rows행)"; return 0; fi
+  hour=$(jq -er '.hour' <<<"$answer") || return 1
+  ev="$STATE/seal-evidence-$fid.json"
+  jq -e '.seal' <<<"$answer" > "$ev" || { SEAL_RESULT="봉인 미완료: 근거 파일 만들기 실패"; return 1; }
+  echo "봉인 근거: $ev (시간 $hour UTC, 마지막 순번 $last)"
+  if seal_job "$hour" "$ev"; then SEAL_RESULT="봉인 완료 ($hour UTC)"; return 0; fi
   SEAL_RESULT="봉인 미완료: archiver seal 실패, 근거 $ev (위 seal 로그 확인)"; return 1
 }
 
@@ -403,7 +402,7 @@ if [ $DRY = 1 ]; then
   plan "안전 점검 도구 (${SAFETY_TOOL:-아직 연결 안 됨, 건너뜀})"
   plan "B 입구 닫기: ingest-b 0, Pod 0개 확인 (최대 60초)"
   plan "raw-b processor 남은 것 0 확인 (최대 60초). 0이 아니면 lease 전환 안 하고 ingest-b 원래대로"
-  plan "B 마지막 시간 봉인 ($SEAL_OWNER, $SEAL_PROFILE): 보관 대기 0 → archiver-b 끄기 → db-b2로 근거 → archiver seal. 실패하면 '봉인 미완료'로 남기고 계속"
+  plan "B 마지막 시간 봉인 ($SEAL_OWNER, $SEAL_PROFILE): 보관 대기 0 → archiver-b 끄기 → raw-b/AWS 회차별 대조 → archiver seal. 실패하면 '봉인 미완료'로 남기고 계속"
   plan "lease 전환: holder B→A, epoch $L_EPOCH→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
   plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인"
   plan "db-b2 정상 종료, db-main이 종료 체크포인트까지 WAL을 재생했는지 확인"
