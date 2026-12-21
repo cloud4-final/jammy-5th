@@ -54,10 +54,21 @@
 - jammy-obs 경보: `PgBackRestBackupStale`(26시간 성공 없음), `PgBackRestBackupFailed`(info 실패 또는 백업 unit 실패)
 - 알려진 한계: 지표에 repo 구분이 없어, 한 저장소만 오래되면 Stale 경보가 울리지 않습니다. 이 경우는 백업 unit 실패(종료 코드 1)로 Failed 경보가 잡습니다.
 
+### node-exporter 방화벽 (9100)
+
+- 대상: A 7대(db-main, db-a1, db-a2, js-main, js-a1, js-a2, s3-main), B 2대(db-b2, js-b1)
+- `common/systemd/jammy-node-exporter-fw.service` → 서버 `/etc/systemd/system/`. iptables 체인 `JAMMY_NODE_EXPORTER`로 9100을 허용 목록만 받고 나머지는 DROP
+- 허용 목록은 `common/default/jammy-node-exporter-fw.site-a`·`.site-b` → 서버 `/etc/default/jammy-node-exporter-fw`. 목록이 비면 서비스가 아무것도 바꾸지 않고 실패
+  - A: 127.0.0.1, app-a1·app-a2(10.11.20.2·30.2), infra-a1·infra-a2(10.11.20.6·30.6)
+  - B: 127.0.0.1, app-b1·app-b2(10.21.10.2·20.2), infra-b1(10.21.10.6)
+- 바꾼 뒤: `systemctl daemon-reload && systemctl restart jammy-node-exporter-fw`
+- 12/21 vmagent infra VM 이전으로 infra 주소 추가, 허용 목록을 파일로 분리(B 2대가 저장소와 달랐던 것 정리)
+
 ## 파일 구성
 
     common/
-      systemd/                    백업·복원 시험·백업 지표 service와 timer, node-exporter 방화벽 (DB VM 공통)
+      systemd/                    백업·복원 시험·백업 지표 service와 timer, node-exporter 방화벽 (DB·JS·S3 VM 공통)
+      default/                    node-exporter 방화벽 허용 목록 (site-a·site-b)
       pgbr-backup-if-primary.sh   /usr/local/sbin/ 에 둠
       pgbr-restore-test.sh        /usr/local/sbin/ 에 둠
       metrics/                    백업 지표 스크립트 (/usr/local/bin/)
