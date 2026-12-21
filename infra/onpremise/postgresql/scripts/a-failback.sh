@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # A 복귀 스크립트 (재해복구 2탭 뒤: B가 주 DB인 상태에서 A를 되살리기)
 # WSL에서 실행. 두 단계로 나눠서 따로 실행함
+#   a-failback.sh preflight             합동시험 전 실행 환경과 B 조회 경로 확인
 #   a-failback.sh rejoin     [--dry-run]  1단계: A를 조용히 시키고, A DB 3대를 B 뒤에 붙임 (B는 계속 운영)
 #   a-failback.sh switchover [--dry-run]  2단계: 점검 시간에 주 DB를 db-main으로 되돌림 (몇 분 저장 멈춤)
 #   a-failback.sh flux-resume [--dry-run] 3단계: 앱 개수·복제 확인 뒤 스크립트가 멈춘 Flux를 다시 켬 (처음에는 사람이 따로 실행)
@@ -13,7 +14,7 @@
 set -euo pipefail
 
 MODE=${1:-}; DRY=0; [ "${2:-}" = "--dry-run" ] && DRY=1
-case "$MODE" in rejoin|switchover|flux-resume) ;; *) echo "사용: $0 rejoin|switchover|flux-resume [--dry-run]"; exit 2;; esac
+case "$MODE" in preflight|rejoin|switchover|flux-resume) ;; *) echo "사용: $0 preflight|rejoin|switchover|flux-resume [--dry-run]"; exit 2;; esac
 A_DBS=(db-main db-a1 db-a2)
 B_APPS=(jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b jammy-platform-ingest-b jammy-platform-instruction-api)
 B_OFF="jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b"   # 복귀 뒤 0으로 두는 B 앱
@@ -31,9 +32,11 @@ SEAL_PROOF_PROVIDER=${SEAL_PROOF_PROVIDER:-}
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 A_REQUIRED=${A_REQUIRED:-"jammy-platform-dispatcher jammy-platform-processor jammy-platform-ingest-a1 jammy-platform-ingest-a2 jammy-platform-instruction-api"}   # flux-resume 때 1개 이상 준비돼야 하는 A 앱
 MAX_LAG=${MAX_LAG:-16777216}   # db-main이 db-b2보다 이만큼(바이트) 이상 뒤처지면 복귀 안 함
-mkdir -p "$STATE"
-LOG="$STATE/$MODE-$(date +%Y%m%d-%H%M%S)$([ $DRY = 1 ] && echo -dry || true).txt"
-exec > >(tee -a "$LOG") 2>&1
+if [ "$MODE" != preflight ]; then
+  mkdir -p "$STATE"
+  LOG="$STATE/$MODE-$(date +%Y%m%d-%H%M%S)$([ $DRY = 1 ] && echo -dry || true).txt"
+  exec > >(tee -a "$LOG") 2>&1
+fi
 
 T0=$(date +%s)
 ts() { TZ=Asia/Seoul date '+%H:%M:%S'; }
@@ -115,6 +118,46 @@ js_stream_bounds() {
     | jq -er '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .state] |
          if length == 1 and (.[0].first_seq | type) == "number" and (.[0].last_seq | type) == "number"
          then .[0] | "\(.first_seq) \(.last_seq)" else error("raw-b retained range missing") end'
+}
+preflight() {
+  local failed=0 tool bounds archiver processor
+  for tool in ssh jq python3 timeout; do
+    if ! command -v "$tool" >/dev/null; then
+      printf '[확인 필요] 실행 도구 %s\n' "$tool" >&2
+      failed=1
+    fi
+  done
+  if [ ! -f "$SAFETY_TOOL" ] || [ ! -x "$SAFETY_TOOL" ]; then
+    echo '[확인 필요] SAFETY_TOOL에 실행 가능한 DR 점검 도구 지정' >&2
+    failed=1
+  fi
+  if [ ! -f "$SEAL_PROOF_PROVIDER" ] || [ ! -x "$SEAL_PROOF_PROVIDER" ]; then
+    echo '[확인 필요] SEAL_PROOF_PROVIDER에 실행 가능한 raw-b/AWS 검증기 지정' >&2
+    failed=1
+  fi
+  if [ -z "${DR_TEST_ID:-}" ] || [ ! -d "${DR_HOOK_OUTPUT:-}" ] || [ ! -w "${DR_HOOK_OUTPUT:-}" ]; then
+    echo '[확인 필요] DR_TEST_ID와 기록 가능한 DR_HOOK_OUTPUT 디렉터리 지정' >&2
+    failed=1
+  fi
+  if ! kb get deploy jammy-platform-ingest-b jammy-platform-archiver-b \
+    --request-timeout=8s --no-headers -o custom-columns=NAME:.metadata.name,DESIRED:.spec.replicas,READY:.status.readyReplicas; then
+    echo '[확인 필요] 실행기에서 B 수신기·보관기 Deployment 조회' >&2
+    failed=1
+  fi
+  if bounds=$(js_stream_bounds); then
+    archiver=$(js_pending archiver)
+    processor=$(js_pending processor)
+    printf 'raw-b 최초·최종 순번: %s / 대기+미ACK: archiver=%s processor=%s\n' "$bounds" "$archiver" "$processor"
+    if [ "$archiver" = '?' ] || [ "$processor" = '?' ]; then
+      echo '[확인 필요] raw-b consumer 카운터 조회' >&2
+      failed=1
+    fi
+  else
+    echo '[확인 필요] 실행기에서 js-b1의 raw-b 범위 조회' >&2
+    failed=1
+  fi
+  printf '이 명령은 승인·전환·게시를 실행하지 않습니다. 이번 회차의 AWS 원본 대조는 실제 복귀 중 수행합니다.\n'
+  return "$failed"
 }
 trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$1"; }
 approve() { read -r -p "계속하려면 \"$1\" 이라고 입력: " ans </dev/tty; [ "$(trim "$ans")" = "$1" ] || die "입력이 달라서 멈춤"; }
@@ -245,6 +288,11 @@ seal_last_hour() {
   if seal_job "$hour" "$ev"; then SEAL_RESULT="봉인 완료 ($hour UTC)"; return 0; fi
   SEAL_RESULT="봉인 미완료: archiver seal 실패, 근거 $ev (위 seal 로그 확인)"; return 1
 }
+
+if [ "$MODE" = preflight ]; then
+  preflight
+  exit
+fi
 
 echo "A 복귀 $MODE $([ $DRY = 1 ] && echo 미리보기 || echo 실제 실행), 시작 $(TZ=Asia/Seoul date '+%F %T KST')"
 
