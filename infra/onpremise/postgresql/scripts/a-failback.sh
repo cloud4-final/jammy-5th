@@ -22,7 +22,8 @@ AUTO=$PGDATA/postgresql.auto.conf
 BIN=/usr/lib/postgresql/17/bin
 STATE=${LOG_DIR:-$HOME/dr-evidence/a-failback}
 LEASE_CTL=${LEASE_CTL:-$HOME/jammy-5th/infra/aws/scripts/lease_ctl.py}
-SAFETY_TOOL=${SAFETY_TOOL:-}      # DR 안전 점검 도구 (정해지면 경로 지정, 비어 있으면 건너뜀)
+SAFETY_TOOL=${SAFETY_TOOL:-}
+SAFETY_TOOL_REQUIRED=${SAFETY_TOOL_REQUIRED:-0}
 FLUX_STATE=${FLUX_STATE:-$HOME/dr-evidence}   # 스크립트가 멈춘 Flux 객체 목록 (b2-promote와 같이 씀)
 SEAL_PROFILE=${SEAL_PROFILE:-solar}
 SEAL_OWNER=${SEAL_OWNER:-ingest-b}   # 봉인 대상 = 멈춘 B 수신기의 INSTANCE_ID
@@ -39,6 +40,10 @@ ts() { TZ=Asia/Seoul date '+%H:%M:%S'; }
 step() { echo; echo "##### [$(ts) KST, +$(( $(date +%s) - T0 ))초] $*"; }
 die() { echo "[멈춤] $*"; echo "기록: $LOG"; exit 1; }
 plan() { echo "  (미리보기) 할 일: $*"; }
+# Check before Flux, lease, or DB changes in the rehearsal that requires the hook.
+if [ "$MODE" = switchover ] && [ "$SAFETY_TOOL_REQUIRED" = 1 ] && [ "$DRY" = 0 ] && [ ! -x "$SAFETY_TOOL" ]; then
+  die "합동시험용 안전 점검 도구가 없거나 실행할 수 없음"
+fi
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
 pq() { "${SSH[@]}" "$1" 'cd /tmp && sudo -n runuser -u postgres -- psql -d jammy -X -At -v ON_ERROR_STOP=1' <<<"$2"; }
 rs() { local h=$1; shift; "${SSH[@]}" "$h" "cd /tmp && $*"; }
@@ -90,7 +95,11 @@ flux_settle() { # A|B, kxa|kxb → 진행 중인 적용이 없을 때까지 최�
 safety_check() { # 단계 이름
   if [ -z "$SAFETY_TOOL" ]; then echo "안전 점검 도구: 아직 연결 안 됨, 건너뜀 ($1)"; return 0; fi
   echo "안전 점검 ($1): $SAFETY_TOOL"
-  "$SAFETY_TOOL" "$1" || die "안전 점검 실패 ($1). 여기까지 바뀐 것: 위 기록 참고"
+  if [ "$#" = 2 ]; then
+    "$SAFETY_TOOL" "$1" <<<"$2" || die "안전 점검 실패 ($1). 여기까지 바뀐 것: 위 기록 참고"
+  else
+    "$SAFETY_TOOL" "$1" || die "안전 점검 실패 ($1). 여기까지 바뀐 것: 위 기록 참고"
+  fi
 }
 # raw-b 소비자의 대기+미ACK 수 (조회 실패면 ?)
 js_pending() { # processor|archiver
@@ -536,17 +545,40 @@ done
 [ "$ok" = t ] || die "db-main이 db-b2 종료 체크포인트까지 재생하지 못함. 되돌리기: db-b2를 다시 켜고 B 앱 개수 복구, lease는 석현님과 B로 되돌림"
 echo "db-main이 종료 체크포인트까지 재생 완료"
 
+pre_promotion_boundary() {
+  pods=$(ka get pods --no-headers) || die "승격 직전 A Pod 조회 실패"
+  ! grep -qE "^($A_CORE)" <<<"$pods" || die "승격 직전에 A 앱 Pod가 남아 있음"
+  pods=$(kb get pods --no-headers) || die "승격 직전 B Pod 조회 실패"
+  ! grep -qE "^($B_CORE)" <<<"$pods" || die "승격 직전에 B 앱 Pod가 남아 있음"
+  rs db-b2 "sudo -n systemctl show postgresql@17-main --property=ActiveState --value" > "$STATE/b-db-state-last.txt" \
+    || die "승격 직전 B DB 종료 상태 조회 실패"
+  [ "$(cat "$STATE/b-db-state-last.txt")" = inactive ] || die "승격 직전 B DB가 inactive가 아님"
+  lease_state && [[ "$L_HOLDER" = A && "$L_EPOCH" = "$((b_epoch + 1))" && "$L_PAST" =~ ^[0-9]+$ ]] \
+    || die "만료된 A lease와 이번 B epoch+1이 확인되지 않음"
+}
+
 step "4b 승격 직전 상태 확인"
-safety_check before-a-promotion
-pods=$(ka get pods --no-headers) || die "승격 직전 A Pod 조회 실패"
-! grep -qE "^($A_CORE)" <<<"$pods" || die "승격 직전에 A 앱 Pod가 남아 있음"
-pods=$(kb get pods --no-headers) || die "승격 직전 B Pod 조회 실패"
-! grep -qE "^($B_CORE)" <<<"$pods" || die "승격 직전에 B 앱 Pod가 남아 있음"
-rs db-b2 "sudo -n systemctl show postgresql@17-main --property=ActiveState --value" > "$STATE/b-db-state-last.txt" \
-  || die "승격 직전 B DB 종료 상태 조회 실패"
-[ "$(cat "$STATE/b-db-state-last.txt")" = inactive ] || die "승격 직전 B DB가 inactive가 아님"
-lease_state && [[ "$L_HOLDER" = A && "$L_EPOCH" = "$((b_epoch + 1))" && "$L_PAST" =~ ^[0-9]+$ ]] \
-  || die "만료된 A lease와 이번 B epoch+1이 확인되지 않음"
+pre_promotion_boundary
+if [ -n "$SAFETY_TOOL" ]; then
+  a_state=$(pq db-main "select pg_is_in_recovery()::text || ' ' || current_setting('transaction_read_only') || ' ' || coalesce(pg_last_wal_replay_lsn()::text,'-')") \
+    || die "승격 직전 A 읽기 전용 상태와 WAL 위치 조회 실패"
+  read -r recovery read_only replay_lsn <<<"$a_state"
+  [ "$recovery" = true ] && [ "$read_only" = on ] || die "승격 직전 A가 읽기 전용 복제본이 아님"
+  # lease show reports whole seconds relative to the local AWS CLI observation.
+  # Recheck the live lease after the external guard rather than extending that observation.
+  expires_at=$(( $(date +%s) - L_PAST ))
+  evidence=$(jq -cn --argjson epoch "$L_EPOCH" --argjson prior "$b_epoch" \
+    --argjson expires "$expires_at" --arg replay "$replay_lsn" --arg checkpoint "$END" \
+    '{lease:{holder:"A",epoch:$epoch,expires_at:$expires},b_takeover_epoch:$prior,
+      a_db:{in_recovery:true,transaction_read_only:true,replay_lsn:$replay},
+      b_db:{writes_blocked:true,shutdown_checkpoint_lsn:$checkpoint},
+      same_wal_history:true,a_app_pods:{dispatcher:0,processor:0,"instruction-api":0}}') \
+    || die "승격 직전 근거 구성 실패"
+  safety_check before-a-promotion "$evidence"
+  pre_promotion_boundary
+else
+  safety_check before-a-promotion
+fi
 
 step "5 db-main 승격"
 [ "$(pq db-main "select pg_promote(true, 60)")" = t ] || die "승격 실패"

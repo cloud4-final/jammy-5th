@@ -15,7 +15,8 @@ A_DB=("10.11.11.1" "10.11.21.1")   # db-main, db-a1 (B에서 a2로 가는 길은
 B_API=http://10.21.20.1:30080/v1/instructions
 NS=jammy
 LEASE_CTL=${LEASE_CTL:-$HOME/jammy-5th/infra/aws/scripts/lease_ctl.py}
-SAFETY_TOOL=${SAFETY_TOOL:-}      # DR 안전 점검 도구 (정해지면 경로 지정, 비어 있으면 건너뜀)
+SAFETY_TOOL=${SAFETY_TOOL:-}
+SAFETY_TOOL_REQUIRED=${SAFETY_TOOL_REQUIRED:-0}
 FLUX_STATE=${FLUX_STATE:-$HOME/dr-evidence}   # 스크립트가 멈춘 Flux 객체 목록을 두는 곳 (a-failback과 같이 씀)
 MIN_EXPIRED=${MIN_EXPIRED:-180}   # lease 만료 후 이 시간이 지나야 인수 (A ingest 차단 150초보다 뒤)
 LOG_DIR=${LOG_DIR:-$HOME/dr-evidence/b2-promote}
@@ -28,6 +29,10 @@ ts() { TZ=Asia/Seoul date '+%H:%M:%S'; }
 step() { echo; echo "##### [$(ts) KST, +$(( $(date +%s) - T0 ))초] $*"; }
 die() { echo "!!! 멈춤: $*"; echo "기록: $LOG"; exit 1; }
 plan() { echo "  (미리보기) 할 일: $*"; }
+# Check before Flux, lease, or DB changes in the rehearsal that requires the hook.
+if [ "$SAFETY_TOOL_REQUIRED" = 1 ] && [ "$DRY" = 0 ] && [ ! -x "$SAFETY_TOOL" ]; then
+  die "합동시험용 안전 점검 도구가 없거나 실행할 수 없음"
+fi
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
 lease() { python3 "$LEASE_CTL" "$@"; }
 # operator 역할 임시 자격 증명을 한 번만 받아 둠 (MFA 한 번). 화면·기록에 출력하지 않음

@@ -35,3 +35,16 @@ python3 infra/onpremise/postgresql/scripts/check-jetstream-seal-proof.py b-last-
 `closeout`에는 전달한 값과 보관기 owner 일치 여부를 기록한다. `aws_archive.checked_at_utc`는 수신 종료 뒤 찍는다.
 검증기 미설정, consumer 수치 누락, 수신 종료 전 확인, 다른 회차, 최종 순번 불일치, 비교 도중 스트림 범위 변경이면 봉인을 미완료로 남긴다. 게시 직전에 B 수신기·보관기 Deployment의 목표 개수가 모두 0이고 해당 Pod가 없는지 재확인한다. 조회에 실패하거나 다시 기동된 경우에도 게시하지 않는다.
 실제 검증기 서비스 주소와 읽기 권한은 합동 시험에서 연결한다. 보존한 과거 증거는 조회 검산에 사용할 수 있다.
+
+### 합동시험 안전 점검 연결
+
+합동시험에서는 SAFETY_TOOL을 dr-safety-hook.sh의 절대 경로에 지정하고 SAFETY_TOOL_REQUIRED=1로 설정한다.
+운영자가 합동시험에서 사용할 실제 도구 위치를 확인하기 전에는 이 옵션을 배포 설정에 추가하지 않는다.
+DR_TAKEOVER_CHECKER에는 shutdown_checkpoint_lsn 입력을 지원하는 검토된 takeover.py의 절대 경로를 지정한다.
+DR_HOOK_OUTPUT은 해당 회차 전용 비공개 디렉터리, DR_TEST_ID는 합동시험 ID다.
+
+B 인수 전에는 B context, 검토한 Helm 차트, 읽기용 PostgreSQL 서비스와 운영자가 확인한 A 쓰기·발송 차단 근거를 전달한다.
+A 승격 전에는 현재 실행의 B 종료 체크포인트와 A 복제 상태·WAL, 만료된 A lease의 epoch를 표준 입력으로 전달한다.
+체크포인트는 WAL 재생의 하한으로 사용한다. 검사기 통과 뒤 양쪽 앱, B DB 정지, lease를 다시 확인한다.
+
+B 원본 봉인 근거가 없는 경우에는 봉인 미완료를 기록한다. A 승격 가능 여부는 DB·WAL·lease 점검에서 별도로 판정한다.
