@@ -94,8 +94,12 @@ safety_check() { # 단계 이름
 }
 # raw-b 소비자의 대기+미ACK 수 (조회 실패면 ?)
 js_pending() { # processor|archiver
-  "${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null \
-    | jq -r --arg c "$1" '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .consumer_detail[]? | select(.name==$c) | (.num_pending+.num_ack_pending)][0] // "?"' 2>/dev/null || echo '?'
+  "${SSH[@]}" js-b1 'curl -fsS "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null \
+    | jq -er --arg c "$1" '
+        [.account_details[]?.stream_detail[]? | select(.name=="raw-b")
+          | .consumer_detail[]? | select(.name==$c)] | if length != 1 then error("consumer missing or ambiguous")
+        else .[0] | [.num_pending, .num_ack_pending] | if all(.[]; type=="number" and .>=0 and floor==.)
+          then add else error("consumer counters missing or invalid") end end' 2>/dev/null || echo '?'
 }
 js_stream_bounds() {
   "${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true"' </dev/null \
@@ -185,7 +189,7 @@ seal_job() { # 시간, 근거 파일
 # B 수신 종료 뒤 JetStream과 AWS를 읽는 현장 검증기가 회차별 근거를 제공한다.
 # 검증이나 봉인 실패는 미완료로 남기고 복귀 자체는 계속한다.
 seal_last_hour() {
-  local fid=$1 epoch=$2 gone=$3 ap='?' i left hour first last ev stream proof answer pods
+  local fid=$1 epoch=$2 gone=$3 ap='?' i left hour first last ev stream proof answer pods deployments
   if [ -z "$SEAL_PROOF_PROVIDER" ] || [ ! -x "$SEAL_PROOF_PROVIDER" ]; then
     SEAL_RESULT="봉인 미완료: 승인된 읽기 전용 raw-b/AWS 검증기 미설정"
     return 1
@@ -216,6 +220,15 @@ seal_last_hour() {
     return 1
   fi
   [ "$(js_stream_bounds)" = "$stream" ] || { SEAL_RESULT="봉인 미완료: 대조 중 raw-b 범위 변경"; return 1; }
+  # Flux 또는 수동 조작이 확인 중 B 수신기나 보관기를 다시 켰다면 게시하지 않는다.
+  if ! deployments=$(kb get deploy jammy-platform-ingest-b jammy-platform-archiver-b -o json) ||
+     ! jq -e '[.items[] | select(.spec.replicas == 0) | .metadata.name] | sort ==
+              ["jammy-platform-archiver-b", "jammy-platform-ingest-b"]' <<<"$deployments" >/dev/null ||
+     ! pods=$(kb get pods --no-headers) ||
+     grep -qE '^jammy-platform-(ingest-b|archiver-b)-' <<<"$pods"; then
+    SEAL_RESULT="봉인 미완료: 게시 직전 B 수신기·보관기 정지를 재확인하지 못함"
+    return 1
+  fi
   hour=$(jq -er '.hour' <<<"$answer") || return 1
   ev="$STATE/seal-evidence-$fid.json"
   jq -e '.seal' <<<"$answer" > "$ev" || { SEAL_RESULT="봉인 미완료: 근거 파일 만들기 실패"; return 1; }

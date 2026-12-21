@@ -25,7 +25,7 @@ B가 JetStream 모드일 때는 계량 원문을 `db-b2.raw_events`에서 찾을
 python3 infra/onpremise/postgresql/scripts/check-jetstream-seal-proof.py b-last-hour-audit.json
 ```
 
-12/19 12시 KST의 보존 관측은 순번 502–704와 고유 이벤트 812개가 일치했고, 봉인 마커는 0개였다. 이 명령은 저장한 증거의 대조 결과만 반환한다. 실시간 봉인 호출 전에 **같은 복귀 회차에서 B 입구가 닫혔는지, 해당 raw-b 마지막 순번이 고정됐는지, 보관기 대기·미ACK가 0인지**를 새로 확인한다. 승인된 종료 근거를 B1이 읽는지 확인한 뒤 봉인을 게시한다. 기존 A 복귀 스크립트는 이 사전 대조를 호출하지 않는다.
+12/19 12시 KST의 보존 관측은 순번 502–704와 고유 이벤트 812개가 일치했고, 봉인 마커는 0개였다. 이 명령은 저장한 증거의 대조 결과만 반환한다. 실시간 봉인 호출 전에 **같은 복귀 회차에서 B 입구가 닫혔는지, 해당 raw-b 마지막 순번이 고정됐는지, 보관기 대기·미ACK가 0인지**를 새로 확인한다. 승인된 종료 근거를 B1이 읽는지 확인한 뒤 봉인을 게시한다. 저장된 관측은 게시 조건을 대신하지 않는다. 아래 운영 검증기가 현재 회차의 원본을 새로 대조한다.
 
 ### JetStream 입력의 복귀 연동
 
@@ -33,5 +33,5 @@ python3 infra/onpremise/postgresql/scripts/check-jetstream-seal-proof.py b-last-
 검증기는 순서대로 `failback_id lease_epoch ingest_gone_at owner profile retained_first stream_last` 인자를 받고,
 이번 회차에 읽은 raw-b와 AWS Parquet/manifest의 비교 결과를 표준 출력에 JSON으로 반환한다.
 `closeout`에는 전달한 값과 보관기 owner 일치 여부를 기록한다. `aws_archive.checked_at_utc`는 수신 종료 뒤 찍는다.
-검증기 미설정, 수신 종료 전 확인, 다른 회차, 최종 순번 불일치, 비교 도중 스트림 범위 변경이면 봉인을 미완료로 남긴다.
+검증기 미설정, consumer 수치 누락, 수신 종료 전 확인, 다른 회차, 최종 순번 불일치, 비교 도중 스트림 범위 변경이면 봉인을 미완료로 남긴다. 게시 직전에 B 수신기·보관기 Deployment의 목표 개수가 모두 0이고 해당 Pod가 없는지 재확인한다. 조회에 실패하거나 다시 기동된 경우에도 게시하지 않는다.
 실제 검증기 서비스 주소와 읽기 권한은 합동 시험에서 연결한다. 보존한 과거 증거는 조회 검산에 사용할 수 있다.
