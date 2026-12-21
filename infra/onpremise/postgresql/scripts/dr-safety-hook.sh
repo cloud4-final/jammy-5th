@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-: "${DR_TAKEOVER_CHECKER:?}" "${DR_HOOK_OUTPUT:?}" "${DR_TEST_ID:?}"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+DR_TAKEOVER_CHECKER=${DR_TAKEOVER_CHECKER:-$script_dir/takeover.py}
+: "${DR_HOOK_OUTPUT:?}" "${DR_TEST_ID:?}"
+if [ ! -r "$DR_TAKEOVER_CHECKER" ]; then
+  echo "DR 점검 도구 파일을 읽을 수 없습니다." >&2
+  exit 2
+fi
 case "${1:-}" in
   before-a-promotion)
     proof=$(mktemp "$DR_HOOK_OUTPUT/promotion-input.XXXXXX")

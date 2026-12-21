@@ -40,7 +40,7 @@ python3 infra/onpremise/postgresql/scripts/check-jetstream-seal-proof.py b-last-
 
 합동시험에서는 SAFETY_TOOL을 dr-safety-hook.sh의 절대 경로에 지정하고 SAFETY_TOOL_REQUIRED=1로 설정한다.
 운영자가 합동시험에서 사용할 실제 도구 위치를 확인하기 전에는 이 옵션을 배포 설정에 추가하지 않는다.
-DR_TAKEOVER_CHECKER에는 shutdown_checkpoint_lsn 입력을 지원하는 검토된 takeover.py의 절대 경로를 지정한다.
+연결 스크립트는 같은 디렉터리의 takeover.py를 기본으로 사용한다. 따로 배포한 검토본은 DR_TAKEOVER_CHECKER로 지정할 수 있다.
 DR_HOOK_OUTPUT은 해당 회차 전용 비공개 디렉터리, DR_TEST_ID는 합동시험 ID다.
 
 B 인수 전에는 B context, 검토한 Helm 차트, 읽기용 PostgreSQL 서비스와 운영자가 확인한 A 쓰기·발송 차단 근거를 전달한다.
