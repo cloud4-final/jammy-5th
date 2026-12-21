@@ -16,3 +16,35 @@
 ## 운영 반영 조건
 
 현재 B1은 시간 종료보다 이른 watermark의 일반 봉인을 거절한다. 종료 근거를 읽는 방식과 B1의 B 경로 읽기 권한이 검증될 때까지 이 시간의 확정 정산은 대기한다. A 복귀와 서비스 재개에 AWS 마감 완료 대기 조건을 새로 추가하는 것은 별도 결정이다.
+
+### JetStream 운영 모드의 사전 대조
+
+B가 JetStream 모드일 때는 계량 원문을 `db-b2.raw_events`에서 찾을 수 없다. 원본을 읽은 `raw-b` 순번·이벤트 ID 해시와 AWS manifest·Parquet 검증 결과를 각각 기록하고, 저장한 관측을 읽기 전용으로 비교한다.
+
+```bash
+python3 infra/onpremise/postgresql/scripts/check-jetstream-seal-proof.py b-last-hour-audit.json
+```
+
+12/19 12시 KST의 보존 관측은 순번 502–704와 고유 이벤트 812개가 일치했고, 봉인 마커는 0개였다. 이 명령은 저장한 증거의 대조 결과만 반환한다. 실시간 봉인 호출 전에 **같은 복귀 회차에서 B 입구가 닫혔는지, 해당 raw-b 마지막 순번이 고정됐는지, 보관기 대기·미ACK가 0인지**를 새로 확인한다. 승인된 종료 근거를 B1이 읽는지 확인한 뒤 봉인을 게시한다. 저장된 관측은 게시 조건을 대신하지 않는다. 아래 운영 검증기가 현재 회차의 원본을 새로 대조한다.
+
+### JetStream 입력의 복귀 연동
+
+`SEAL_PROOF_PROVIDER`를 지정하면 B 수신기 종료, archiver 대기/미ACK 0, 보관기 Pod 종료를 확인한 뒤 실행한다.
+검증기는 순서대로 `failback_id lease_epoch ingest_gone_at owner profile retained_first stream_last` 인자를 받고,
+이번 회차에 읽은 raw-b와 AWS Parquet/manifest의 비교 결과를 표준 출력에 JSON으로 반환한다.
+`closeout`에는 전달한 값과 보관기 owner 일치 여부를 기록한다. `aws_archive.checked_at_utc`는 수신 종료 뒤 찍는다.
+검증기 미설정, consumer 수치 누락, 수신 종료 전 확인, 다른 회차, 최종 순번 불일치, 비교 도중 스트림 범위 변경이면 봉인을 미완료로 남긴다. 게시 직전에 B 수신기·보관기 Deployment의 목표 개수가 모두 0이고 해당 Pod가 없는지 재확인한다. 조회에 실패하거나 다시 기동된 경우에도 게시하지 않는다.
+실제 검증기 서비스 주소와 읽기 권한은 합동 시험에서 연결한다. 보존한 과거 증거는 조회 검산에 사용할 수 있다.
+
+### 합동시험 안전 점검 연결
+
+합동시험에서는 SAFETY_TOOL을 dr-safety-hook.sh의 절대 경로에 지정하고 SAFETY_TOOL_REQUIRED=1로 설정한다.
+운영자가 합동시험에서 사용할 실제 도구 위치를 확인하기 전에는 이 옵션을 배포 설정에 추가하지 않는다.
+연결 스크립트는 같은 디렉터리의 takeover.py를 기본으로 사용한다. 따로 배포한 검토본은 DR_TAKEOVER_CHECKER로 지정할 수 있다.
+DR_HOOK_OUTPUT은 해당 회차 전용 비공개 디렉터리, DR_TEST_ID는 합동시험 ID다.
+
+B 인수 전에는 B context, 검토한 Helm 차트, 읽기용 PostgreSQL 서비스와 운영자가 확인한 A 쓰기·발송 차단 근거를 전달한다.
+A 승격 전에는 현재 실행의 B 종료 체크포인트와 A 복제 상태·WAL, 만료된 A lease의 epoch를 표준 입력으로 전달한다.
+체크포인트는 WAL 재생의 하한으로 사용한다. 검사기 통과 뒤 양쪽 앱, B DB 정지, lease를 다시 확인한다.
+
+B 원본 봉인 근거가 없는 경우에는 봉인 미완료를 기록한다. A 승격 가능 여부는 DB·WAL·lease 점검에서 별도로 판정한다.

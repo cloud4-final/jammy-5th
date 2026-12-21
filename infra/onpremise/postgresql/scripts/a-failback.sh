@@ -22,10 +22,13 @@ AUTO=$PGDATA/postgresql.auto.conf
 BIN=/usr/lib/postgresql/17/bin
 STATE=${LOG_DIR:-$HOME/dr-evidence/a-failback}
 LEASE_CTL=${LEASE_CTL:-$HOME/jammy-5th/infra/aws/scripts/lease_ctl.py}
-SAFETY_TOOL=${SAFETY_TOOL:-}      # DR 안전 점검 도구 (정해지면 경로 지정, 비어 있으면 건너뜀)
+SAFETY_TOOL=${SAFETY_TOOL:-}
+SAFETY_TOOL_REQUIRED=${SAFETY_TOOL_REQUIRED:-0}
 FLUX_STATE=${FLUX_STATE:-$HOME/dr-evidence}   # 스크립트가 멈춘 Flux 객체 목록 (b2-promote와 같이 씀)
 SEAL_PROFILE=${SEAL_PROFILE:-solar}
 SEAL_OWNER=${SEAL_OWNER:-ingest-b}   # 봉인 대상 = 멈춘 B 수신기의 INSTANCE_ID
+SEAL_PROOF_PROVIDER=${SEAL_PROOF_PROVIDER:-}
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 A_REQUIRED=${A_REQUIRED:-"jammy-platform-dispatcher jammy-platform-processor jammy-platform-ingest-a1 jammy-platform-ingest-a2 jammy-platform-instruction-api"}   # flux-resume 때 1개 이상 준비돼야 하는 A 앱
 MAX_LAG=${MAX_LAG:-16777216}   # db-main이 db-b2보다 이만큼(바이트) 이상 뒤처지면 복귀 안 함
 mkdir -p "$STATE"
@@ -37,6 +40,10 @@ ts() { TZ=Asia/Seoul date '+%H:%M:%S'; }
 step() { echo; echo "##### [$(ts) KST, +$(( $(date +%s) - T0 ))초] $*"; }
 die() { echo "[멈춤] $*"; echo "기록: $LOG"; exit 1; }
 plan() { echo "  (미리보기) 할 일: $*"; }
+# Check before Flux, lease, or DB changes in the rehearsal that requires the hook.
+if [ "$MODE" = switchover ] && [ "$SAFETY_TOOL_REQUIRED" = 1 ] && [ "$DRY" = 0 ] && [ ! -x "$SAFETY_TOOL" ]; then
+  die "합동시험용 안전 점검 도구가 없거나 실행할 수 없음"
+fi
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
 pq() { "${SSH[@]}" "$1" 'cd /tmp && sudo -n runuser -u postgres -- psql -d jammy -X -At -v ON_ERROR_STOP=1' <<<"$2"; }
 rs() { local h=$1; shift; "${SSH[@]}" "$h" "cd /tmp && $*"; }
@@ -88,16 +95,26 @@ flux_settle() { # A|B, kxa|kxb → 진행 중인 적용이 없을 때까지 최�
 safety_check() { # 단계 이름
   if [ -z "$SAFETY_TOOL" ]; then echo "안전 점검 도구: 아직 연결 안 됨, 건너뜀 ($1)"; return 0; fi
   echo "안전 점검 ($1): $SAFETY_TOOL"
-  "$SAFETY_TOOL" "$1" || die "안전 점검 실패 ($1). 여기까지 바뀐 것: 위 기록 참고"
+  if [ "$#" = 2 ]; then
+    "$SAFETY_TOOL" "$1" <<<"$2" || die "안전 점검 실패 ($1). 여기까지 바뀐 것: 위 기록 참고"
+  else
+    "$SAFETY_TOOL" "$1" || die "안전 점검 실패 ($1). 여기까지 바뀐 것: 위 기록 참고"
+  fi
 }
 # raw-b 소비자의 대기+미ACK 수 (조회 실패면 ?)
 js_pending() { # processor|archiver
-  "${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null \
-    | jq -r --arg c "$1" '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .consumer_detail[]? | select(.name==$c) | (.num_pending+.num_ack_pending)][0] // "?"' 2>/dev/null || echo '?'
+  "${SSH[@]}" js-b1 'curl -fsS "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null \
+    | jq -er --arg c "$1" '
+        [.account_details[]?.stream_detail[]? | select(.name=="raw-b")
+          | .consumer_detail[]? | select(.name==$c)] | if length != 1 then error("consumer missing or ambiguous")
+        else .[0] | [.num_pending, .num_ack_pending] | if all(.[]; type=="number" and .>=0 and floor==.)
+          then add else error("consumer counters missing or invalid") end end' 2>/dev/null || echo '?'
 }
-js_last_seq() {
+js_stream_bounds() {
   "${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true"' </dev/null \
-    | jq -r '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .state.last_seq][0] // empty' 2>/dev/null
+    | jq -er '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .state] |
+         if length == 1 and (.[0].first_seq | type) == "number" and (.[0].last_seq | type) == "number"
+         then .[0] | "\(.first_seq) \(.last_seq)" else error("raw-b retained range missing") end'
 }
 trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$1"; }
 approve() { read -r -p "계속하려면 \"$1\" 이라고 입력: " ans </dev/tty; [ "$(trim "$ans")" = "$1" ] || die "입력이 달라서 멈춤"; }
@@ -151,11 +168,6 @@ wait_stream() { # 받는 서버, 기다릴 초
 }
 
 # ---------- B 마지막 시간 봉인 ----------
-# 이 시간 범위의 첫·마지막 raw-b 순번(first_seq·final_seq). 구하는 방법이 정해지면 여기를 채움 (다정 확인 대기)
-# 성공하면 "첫 마지막" 출력, 못 구하면 1
-seal_seq_bounds() { # 시간(UTC, 예 2026-12-19T03:00:00Z)
-  return 1
-}
 # 보관기 설정(이미지·환경·인증)을 그대로 복사한 일회성 Job으로 archiver seal 실행. 성공이면 0
 seal_job() { # 시간, 근거 파일
   local hour=$1 ev=$2 name dep spec i st out
@@ -183,32 +195,54 @@ seal_job() { # 시간, 근거 파일
   kb delete configmap "$name" >/dev/null 2>&1 || true
   case "$st" in 1/*) grep -qE '"created":(true|false)' <<<"$out";; *) return 1;; esac
 }
-# 순서: 보관 대기 0 → archiver-b 끄기 → db-b2에서 근거 만들기 → 봉인. 어떤 실패도 복귀를 멈추지 않음 (SEAL_RESULT에 남김)
-seal_last_hour() { # 복귀 이름, lease epoch, B 입구가 사라진 시각(UTC)
-  local fid=$1 epoch=$2 gone=$3 ap='?' i left hour ids rows hash last bounds first final ev
+# B 수신 종료 뒤 JetStream과 AWS를 읽는 현장 검증기가 회차별 근거를 제공한다.
+# 검증이나 봉인 실패는 미완료로 남기고 복귀 자체는 계속한다.
+seal_last_hour() {
+  local fid=$1 epoch=$2 gone=$3 ap='?' i left hour first last ev stream proof answer pods deployments
+  if [ -z "$SEAL_PROOF_PROVIDER" ] || [ ! -x "$SEAL_PROOF_PROVIDER" ]; then
+    SEAL_RESULT="봉인 미완료: 승인된 읽기 전용 raw-b/AWS 검증기 미설정"
+    return 1
+  fi
   for i in $(seq 1 24); do ap=$(js_pending archiver); [ "$ap" = 0 ] && break; sleep 5; done
   if [ "$ap" != 0 ]; then SEAL_RESULT="봉인 미완료: B 보관 대기 $ap (2분 안에 안 비워짐)"; return 1; fi
   kb scale deploy jammy-platform-archiver-b --replicas=0 >/dev/null || { SEAL_RESULT="봉인 미완료: archiver-b 끄기 실패"; return 1; }
   left=x; for i in $(seq 1 24); do
-    left=$(kb get pods --no-headers 2>/dev/null | grep -c '^jammy-platform-archiver-b-' || true); [ "$left" = 0 ] && break; sleep 5
+    if pods=$(kb get pods --no-headers 2>/dev/null); then
+      left=$(grep -c '^jammy-platform-archiver-b-' <<<"$pods" || true)
+    else
+      left=x
+    fi
+    [ "$left" = 0 ] && break; sleep 5
   done
   [ "$left" = 0 ] || { SEAL_RESULT="봉인 미완료: archiver-b Pod가 안 사라짐"; return 1; }
   echo "B 보관 대기 0, archiver-b 멈춤"
-  hour=$(pq db-b2 "select coalesce(to_char(date_trunc('hour', max(event_time) at time zone 'UTC'), 'YYYY-MM-DD\"T\"HH24:00:00\"Z\"'), '') from jammy.raw_events where ingest_id='$SEAL_OWNER' and profile='$SEAL_PROFILE' and received_at > now() - interval '3 days'") || hour=""
-  [ -n "$hour" ] || { SEAL_RESULT="봉인 미완료: db-b2에서 $SEAL_OWNER 계량을 못 찾음"; return 1; }
-  ids=$(pq db-b2 "select distinct event_id from jammy.raw_events where ingest_id='$SEAL_OWNER' and profile='$SEAL_PROFILE' and event_time >= '$hour'::timestamptz and event_time < '$hour'::timestamptz + interval '1 hour'" | LC_ALL=C sort) || ids=""
-  rows=$(grep -c . <<<"$ids" || true)
-  hash=$(printf '%s\n' "$ids" | sha256sum | awk '{print $1}')
-  last=$(js_last_seq)
+  stream=$(js_stream_bounds) || { SEAL_RESULT="봉인 미완료: raw-b 범위 조회 실패"; return 1; }
+  read -r first last <<<"$stream"
+  proof=$(mktemp "$STATE/seal-proof-$fid.XXXXXXXX") || return 1
+  if ! timeout 90 "$SEAL_PROOF_PROVIDER" "$fid" "$epoch" "$gone" "$SEAL_OWNER" "$SEAL_PROFILE" "$first" "$last" > "$proof"; then
+    SEAL_RESULT="봉인 미완료: raw-b/AWS 원본 근거 수집 실패"
+    return 1
+  fi
+  if ! answer=$(python3 "$SCRIPT_DIR/check-jetstream-seal-proof.py" "$proof" --closeout \
+      "$fid" "$epoch" "$gone" "$SEAL_OWNER" "$SEAL_PROFILE" "$first" "$last"); then
+    SEAL_RESULT="봉인 미완료: 이번 복귀의 raw-b/AWS 근거 불일치"
+    return 1
+  fi
+  [ "$(js_stream_bounds)" = "$stream" ] || { SEAL_RESULT="봉인 미완료: 대조 중 raw-b 범위 변경"; return 1; }
+  # Flux 또는 수동 조작이 확인 중 B 수신기나 보관기를 다시 켰다면 게시하지 않는다.
+  if ! deployments=$(kb get deploy jammy-platform-ingest-b jammy-platform-archiver-b -o json) ||
+     ! jq -e '[.items[] | select(.spec.replicas == 0) | .metadata.name] | sort ==
+              ["jammy-platform-archiver-b", "jammy-platform-ingest-b"]' <<<"$deployments" >/dev/null ||
+     ! pods=$(kb get pods --no-headers) ||
+     grep -qE '^jammy-platform-(ingest-b|archiver-b)-' <<<"$pods"; then
+    SEAL_RESULT="봉인 미완료: 게시 직전 B 수신기·보관기 정지를 재확인하지 못함"
+    return 1
+  fi
+  hour=$(jq -er '.hour' <<<"$answer") || return 1
   ev="$STATE/seal-evidence-$fid.json"
-  if bounds=$(seal_seq_bounds "$hour"); then read -r first final <<<"$bounds"; else first=0; final=0; fi
-  jq -n --arg fid "$fid" --argjson epoch "$epoch" --arg gone "$gone" --argjson last "${last:-0}" \
-    --argjson first "$first" --argjson final "$final" --argjson rows "$rows" --arg hash "$hash" \
-    '{failback_id:$fid, lease_epoch:$epoch, ingest_gone_at:$gone, stream:"raw-b", stream_last_seq:$last,
-      first_seq:$first, final_seq:$final, rows:$rows, event_ids_sha256:$hash}' > "$ev" || { SEAL_RESULT="봉인 미완료: 근거 파일 만들기 실패"; return 1; }
-  echo "봉인 근거: $ev (시간 $hour UTC, $rows행, 마지막 순번 ${last:-?})"
-  if [ "$first" = 0 ]; then SEAL_RESULT="봉인 미완료: 순번 범위 구하는 방법 대기, 근거 초안 $ev"; return 1; fi
-  if seal_job "$hour" "$ev"; then SEAL_RESULT="봉인 완료 ($hour UTC, $rows행)"; return 0; fi
+  jq -e '.seal' <<<"$answer" > "$ev" || { SEAL_RESULT="봉인 미완료: 근거 파일 만들기 실패"; return 1; }
+  echo "봉인 근거: $ev (시간 $hour UTC, 마지막 순번 $last)"
+  if seal_job "$hour" "$ev"; then SEAL_RESULT="봉인 완료 ($hour UTC)"; return 0; fi
   SEAL_RESULT="봉인 미완료: archiver seal 실패, 근거 $ev (위 seal 로그 확인)"; return 1
 }
 
@@ -390,10 +424,11 @@ if [ $DRY = 1 ]; then
   plan "안전 점검 도구 (${SAFETY_TOOL:-아직 연결 안 됨, 건너뜀})"
   plan "B 입구 닫기: ingest-b 0, Pod 0개 확인 (최대 60초)"
   plan "raw-b processor 남은 것 0 확인 (최대 60초). 0이 아니면 lease 전환 안 하고 ingest-b 원래대로"
-  plan "B 마지막 시간 봉인 ($SEAL_OWNER, $SEAL_PROFILE): 보관 대기 0 → archiver-b 끄기 → db-b2로 근거 → archiver seal. 실패하면 '봉인 미완료'로 남기고 계속"
+  plan "B 마지막 시간 봉인 ($SEAL_OWNER, $SEAL_PROFILE): 보관 대기 0 → archiver-b 끄기 → raw-b/AWS 회차별 대조 → archiver seal. 실패하면 '봉인 미완료'로 남기고 계속"
   plan "lease 전환: holder B→A, epoch $L_EPOCH→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
   plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인"
-  plan "db-b2 정상 종료, db-main이 마지막 기록까지 받았는지 확인"
+  plan "db-b2 정상 종료, db-main이 종료 체크포인트까지 WAL을 재생했는지 확인"
+  plan "승격 직전 A 만료 lease·이번 epoch, A/B 앱 Pod 0개와 B 종료 증거를 다시 확인"
   plan "db-main 승격"
   plan "A 앱 원래 개수로, A dispatcher의 lease 갱신과 jammy-a fence 해제 확인"
   plan "db-b2를 db-main 복제본으로 다시 켜기 (슬롯 db_b2), db-b2에 남은 슬롯 db_main 삭제, B는 dispatcher·processor·archiver-b 0·나머지 원래대로"
@@ -406,7 +441,7 @@ fi
 [ "$apods" = 0 ] || die "A 앱 Pod가 ${apods}개 켜져 있음. lease A 전에 0개여야 함"
 read -r rstate rlag <<<"$REP"
 [ "$rstate" = streaming ] && [ "${rlag:-x}" -lt "$MAX_LAG" ] 2>/dev/null || die "db-main이 db-b2를 따라오지 못함 ($REP)"
-[ "$L_HOLDER" = A ] && echo "lease 이미 A (이전 실행에서 전환됨). 전환 단계는 건너뜀"
+[ "$L_HOLDER" = B ] || die "B 시작 epoch를 같은 실행에서 확보해야 함. 중간 실패의 자동 재개 대신 현재 DB·lease 상태를 확인"
 step "1 사람 승인"; approve "A로 복귀"
 
 step "1b Flux 멈춤 확인"
@@ -421,6 +456,7 @@ SEAL_RESULT="안 함 (lease가 이미 A였음)"
 step "2 lease A 전환"
 if [ "$L_HOLDER" = B ]; then
   lease_state && [ "$L_HOLDER" = B ] || die "승인 사이 lease가 바뀜: holder=$L_HOLDER (아무것도 안 바뀜)"
+  b_epoch=$L_EPOCH
   # B 입구 먼저 닫고 남은 계량을 B processor가 다 넣은 뒤 lease 전환 (전환 뒤 B는 fence라 처리 못 함, 12/16 9건 미처리)
   [ -s "$STATE/b-replicas.txt" ] || kb get deploy "${B_APPS[@]}" --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/b-replicas.txt"
   IB=$(awk '$1=="jammy-platform-ingest-b"{print $2}' "$STATE/b-replicas.txt")
@@ -476,15 +512,73 @@ kb scale deploy "${B_APPS[@]}" --replicas=0 >/dev/null || die "B 앱 0으로 줄
 wait_zero kb "$B_CORE" "B 앱"
 echo "B 앱 모두 0 (Pod 0개 확인)"
 
-step "4 db-b2 정상 종료, db-main 따라왔는지 확인"
-rs db-b2 "sudo -n systemctl stop postgresql@17-main" && echo "db-b2 멈춤"
-END=$(rs db-b2 "sudo -n $BIN/pg_controldata $PGDATA | awk -F': *' '/Latest checkpoint location/{print \$2}'")
-echo "db-b2 마지막 기록 위치: $END"
-ok=f; for i in $(seq 1 12); do
-  ok=$(pq db-main "select pg_last_wal_receive_lsn() > '$END'::pg_lsn"); [ "$ok" = t ] && break; sleep 5
+step "4 db-b2 정상 종료, db-main WAL 재생 확인"
+b_identity=$(pq db-b2 "select system_identifier::text || ' ' || (('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::bigint)::text from pg_control_system()") \
+  || die "db-b2 현재 WAL 식별자 조회 실패"
+a_identity=$(pq db-main "select system_identifier::text || ' ' || received_tli::text from pg_control_system(), pg_stat_wal_receiver where status='streaming' and sender_host='10.21.22.1' and sender_port=5432 and slot_name='db_main'") \
+  || die "db-main WAL 수신자 조회 실패"
+[[ "$b_identity" =~ ^[0-9]+[[:blank:]][0-9]+$ && "$a_identity" = "$b_identity" ]] \
+  || die "db-main이 db-b2의 현재 WAL 이력을 수신하는지 확인할 수 없음"
+read -r b_system b_timeline <<<"$b_identity"
+rs db-b2 "sudo -n systemctl stop postgresql@17-main" \
+  || die "db-b2 정상 종료 실패. db-main을 승격하지 않음"
+echo "db-b2 멈춤"
+control=$(rs db-b2 "sudo -n env LC_ALL=C $BIN/pg_controldata $PGDATA") \
+  || die "db-b2 제어 파일 조회 실패. db-main을 승격하지 않음"
+state=$(awk -F': *' '/^Database cluster state:/{print $2}' <<<"$control")
+[ "$state" = "shut down" ] || die "db-b2 정상 종료 상태를 확인할 수 없음: ${state:-미확인}"
+b_control_system=$(awk -F': *' '/^Database system identifier:/{print $2}' <<<"$control")
+b_control_timeline=$(awk -F': *' '/^Latest checkpoint.s TimeLineID:/{print $2}' <<<"$control")
+[[ "$b_control_system" = "$b_system" && "$b_control_timeline" = "$b_timeline" ]] \
+  || die "db-b2 종료 체크포인트가 확인한 WAL 이력과 다름"
+END=$(awk -F': *' '/^Latest checkpoint location:/{print $2}' <<<"$control")
+[[ "$END" =~ ^[[:xdigit:]]{1,8}/[[:xdigit:]]{1,8}$ && "$END" != "0/0" ]] \
+  || die "db-b2 종료 체크포인트가 유효하지 않음. db-main을 승격하지 않음"
+echo "db-b2 종료 체크포인트: $END"
+ok=f
+for i in $(seq 1 12); do
+  ok=$(pq db-main "select pg_is_in_recovery() and coalesce(pg_last_wal_replay_lsn() >= '$END'::pg_lsn, false)") \
+    || die "db-main의 WAL 재생 위치 조회 실패. db-main을 승격하지 않음"
+  [ "$ok" = t ] && break
+  sleep 5
 done
-[ "$ok" = t ] || die "db-main이 db-b2 마지막 기록을 못 받음. 되돌리기: db-b2를 다시 켜고 B 앱 개수 복구, lease는 석현님과 B로 되돌림"
-echo "db-main이 끝까지 받음"
+[ "$ok" = t ] || die "db-main이 db-b2 종료 체크포인트까지 재생하지 못함. 되돌리기: db-b2를 다시 켜고 B 앱 개수 복구, lease는 석현님과 B로 되돌림"
+echo "db-main이 종료 체크포인트까지 재생 완료"
+
+pre_promotion_boundary() {
+  pods=$(ka get pods --no-headers) || die "승격 직전 A Pod 조회 실패"
+  ! grep -qE "^($A_CORE)" <<<"$pods" || die "승격 직전에 A 앱 Pod가 남아 있음"
+  pods=$(kb get pods --no-headers) || die "승격 직전 B Pod 조회 실패"
+  ! grep -qE "^($B_CORE)" <<<"$pods" || die "승격 직전에 B 앱 Pod가 남아 있음"
+  rs db-b2 "sudo -n systemctl show postgresql@17-main --property=ActiveState --value" > "$STATE/b-db-state-last.txt" \
+    || die "승격 직전 B DB 종료 상태 조회 실패"
+  [ "$(cat "$STATE/b-db-state-last.txt")" = inactive ] || die "승격 직전 B DB가 inactive가 아님"
+  lease_state && [[ "$L_HOLDER" = A && "$L_EPOCH" = "$((b_epoch + 1))" && "$L_PAST" =~ ^[0-9]+$ ]] \
+    || die "만료된 A lease와 이번 B epoch+1이 확인되지 않음"
+}
+
+step "4b 승격 직전 상태 확인"
+pre_promotion_boundary
+if [ -n "$SAFETY_TOOL" ]; then
+  a_state=$(pq db-main "select pg_is_in_recovery()::text || ' ' || current_setting('transaction_read_only') || ' ' || coalesce(pg_last_wal_replay_lsn()::text,'-')") \
+    || die "승격 직전 A 읽기 전용 상태와 WAL 위치 조회 실패"
+  read -r recovery read_only replay_lsn <<<"$a_state"
+  [ "$recovery" = true ] && [ "$read_only" = on ] || die "승격 직전 A가 읽기 전용 복제본이 아님"
+  # lease show reports whole seconds relative to the local AWS CLI observation.
+  # Recheck the live lease after the external guard rather than extending that observation.
+  expires_at=$(( $(date +%s) - L_PAST ))
+  evidence=$(jq -cn --argjson epoch "$L_EPOCH" --argjson prior "$b_epoch" \
+    --argjson expires "$expires_at" --arg replay "$replay_lsn" --arg checkpoint "$END" \
+    '{lease:{holder:"A",epoch:$epoch,expires_at:$expires},b_takeover_epoch:$prior,
+      a_db:{in_recovery:true,transaction_read_only:true,replay_lsn:$replay},
+      b_db:{writes_blocked:true,shutdown_checkpoint_lsn:$checkpoint},
+      same_wal_history:true,a_app_pods:{dispatcher:0,processor:0,"instruction-api":0}}') \
+    || die "승격 직전 근거 구성 실패"
+  safety_check before-a-promotion "$evidence"
+  pre_promotion_boundary
+else
+  safety_check before-a-promotion
+fi
 
 step "5 db-main 승격"
 [ "$(pq db-main "select pg_promote(true, 60)")" = t ] || die "승격 실패"
