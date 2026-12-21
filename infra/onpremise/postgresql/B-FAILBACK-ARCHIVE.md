@@ -39,6 +39,9 @@ python3 infra/onpremise/postgresql/scripts/check-jetstream-seal-proof.py b-last-
 ### 합동시험 안전 점검 연결
 
 합동시험에서는 SAFETY_TOOL을 dr-safety-hook.sh의 절대 경로에 지정하고 SAFETY_TOOL_REQUIRED=1로 설정한다.
+시험 전에 실제 실행기에서 해당 회차의 `SAFETY_TOOL`, `SEAL_PROOF_PROVIDER`, `DR_TEST_ID`, `DR_HOOK_OUTPUT`을 설정하고 `scripts/a-failback.sh preflight`를 실행한다.
+이 명령은 실행 파일과 로그 경로, B 수신기·보관기 Deployment 조회, `raw-b` 순번과 두 consumer 카운터의 조회 가능 여부를 점검한다.
+대기·미ACK 수는 현재 관측값이다. AWS 원본 대조와 최종 순번 확정은 복귀 중 B 수신 종료 뒤 수행한다.
 운영자가 합동시험에서 사용할 실제 도구 위치를 확인하기 전에는 이 옵션을 배포 설정에 추가하지 않는다.
 연결 스크립트는 같은 디렉터리의 takeover.py를 기본으로 사용한다. 따로 배포한 검토본은 DR_TAKEOVER_CHECKER로 지정할 수 있다.
 DR_HOOK_OUTPUT은 해당 회차 전용 비공개 디렉터리, DR_TEST_ID는 합동시험 ID다.
