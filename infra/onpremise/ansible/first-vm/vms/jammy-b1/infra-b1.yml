@@ -1,0 +1,10 @@
+vm_name: infra-b1
+vm_vcpus: 2
+vm_memory_mib: 4096
+vm_disk_gib: 20
+
+# 감시·배포 도구 전용 노드 (12/21). k3s 라벨 jammy.io/role=infra, taint jammy.io/role=infra:NoSchedule
+vm_bridge: br-svc
+vm_ip_cidr: 10.21.10.6/24
+vm_gateway: 10.21.10.254
+vm_mac: "52:54:00:15:0a:06"
