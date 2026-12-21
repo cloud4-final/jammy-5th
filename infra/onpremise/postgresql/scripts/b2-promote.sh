@@ -5,6 +5,8 @@
 #   실제:                      b2-promote.sh
 # 사람 승인 1번("B로 승격") 뒤 lease 인수 → db-b2 승격 → B 앱 기동을 이어서 진행, 단계 실패 시 멈춤
 # lease 인수는 lease_ctl.py takeover (operator 역할, MFA). 만료 후 MIN_EXPIRED초가 지나야 진행
+# 승인 직후 B Flux를 멈춤(A는 닿을 때만). Flux는 A 복귀가 끝난 뒤 a-failback.sh flux-resume으로 다시 켬
+# B 앱은 dispatcher·processor·ingest-b·instruction-api 4개만 기다리고, 보관기(archiver-b)는 실패해도 "보관 미완료"로 남기고 진행
 set -euo pipefail
 
 DRY=0
@@ -13,6 +15,8 @@ A_DB=("10.11.11.1" "10.11.21.1")   # db-main, db-a1 (B에서 a2로 가는 길은
 B_API=http://10.21.20.1:30080/v1/instructions
 NS=jammy
 LEASE_CTL=${LEASE_CTL:-$HOME/jammy-5th/infra/aws/scripts/lease_ctl.py}
+SAFETY_TOOL=${SAFETY_TOOL:-}      # DR 안전 점검 도구 (정해지면 경로 지정, 비어 있으면 건너뜀)
+FLUX_STATE=${FLUX_STATE:-$HOME/dr-evidence}   # 스크립트가 멈춘 Flux 객체 목록을 두는 곳 (a-failback과 같이 씀)
 MIN_EXPIRED=${MIN_EXPIRED:-180}   # lease 만료 후 이 시간이 지나야 인수 (A ingest 차단 150초보다 뒤)
 LOG_DIR=${LOG_DIR:-$HOME/dr-evidence/b2-promote}
 mkdir -p "$LOG_DIR"
@@ -47,6 +51,53 @@ lease_state() {
 trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$1"; }
 dbq() { "${SSH[@]}" db-b2 'cd /tmp && sudo -n runuser -u postgres -- psql -X -At -v ON_ERROR_STOP=1' <<<"$1"; }
 kc() { "${SSH[@]}" cp-b2 sudo -n k3s kubectl -n "$NS" "$@"; }
+# 네임스페이스를 정하지 않는 kubectl (Flux 객체용). 인자는 원격에서 그대로 쓰이게 따옴표 처리
+kxa() { "${SSH[@]}" cp-a1 "sudo -n k3s kubectl $(printf '%q ' "$@")" </dev/null; }
+kxb() { "${SSH[@]}" cp-b2 "sudo -n k3s kubectl $(printf '%q ' "$@")" </dev/null; }
+FLUX_KINDS="kustomizations.kustomize.toolkit.fluxcd.io helmreleases.helm.toolkit.fluxcd.io"
+# 종류 네임스페이스 이름 suspend(true|false) 한 줄씩
+flux_list() { # kxa|kxb
+  local k out
+  for k in $FLUX_KINDS; do
+    out=$($1 get "$k" -A --no-headers -o custom-columns=NS:.metadata.namespace,N:.metadata.name,S:.spec.suspend) || return 1
+    awk -v k="$k" 'NF{print k, $1, $2, ($3=="true"?"true":"false")}' <<<"$out"
+  done
+}
+flux_summary() { # kxa|kxb → "멈춤 n/전체 m" 또는 조회 실패
+  local l; l=$(flux_list "$1" 2>/dev/null) || { echo "조회 실패"; return 0; }
+  echo "멈춤 $(grep -c ' true$' <<<"$l" || true)/전체 $(grep -c . <<<"$l" || true)"
+}
+# 켜져 있는 Flux 객체를 모두 멈추고 목록을 남김. Kustomization 먼저(HelmRelease를 Git 값으로 되돌리지 못하게)
+flux_suspend() { # A|B, kxa|kxb
+  local site=$1 kx=$2 list k ns n st
+  list=$(flux_list "$kx") || return 1
+  [ -n "$list" ] || return 1
+  mkdir -p "$FLUX_STATE"
+  while read -r k ns n st; do
+    [ "$st" = true ] && continue
+    $kx -n "$ns" patch "$k" "$n" --type=merge -p '{"spec":{"suspend":true}}' >/dev/null || return 1
+    echo "$k $ns $n" >> "$FLUX_STATE/flux-suspended-$site.txt"
+  done <<<"$list"
+  list=$(flux_list "$kx") || return 1
+  ! grep -q ' false$' <<<"$list"
+}
+# 멈춘 뒤에도 이미 시작된 적용(Helm upgrade 등)은 끝까지 감. 그게 끝나야 앱 개수를 바꿔도 되돌려지지 않음
+flux_settle() { # A|B, kxa|kxb → 진행 중인 적용이 없을 때까지 최대 300초
+  local site=$1 kx=$2 busy i
+  for i in $(seq 1 60); do
+    busy=$($kx get helmreleases.helm.toolkit.fluxcd.io,kustomizations.kustomize.toolkit.fluxcd.io -A -o json 2>/dev/null \
+      | jq -r '.items[] | select(any(.status.conditions[]?; (.type=="Reconciling" and .status=="True") or (.type=="Ready" and .status=="Unknown"))) | "\(.kind)/\(.metadata.namespace)/\(.metadata.name)"' 2>/dev/null) || busy="조회 실패"
+    [ -z "$busy" ] && { echo "$site Flux: 진행 중인 적용 없음"; return 0; }
+    [ "$i" = 1 ] && echo "$site Flux 적용 진행 중, 끝날 때까지 기다림: $(tr '\n' ' ' <<<"$busy")"
+    sleep 5
+  done
+  echo "$site Flux 적용이 5분 넘게 안 끝남: $(tr '\n' ' ' <<<"$busy")"; return 1
+}
+safety_check() { # 단계 이름
+  if [ -z "$SAFETY_TOOL" ]; then echo "안전 점검 도구: 아직 연결 안 됨, 건너뜀 ($1)"; return 0; fi
+  echo "안전 점검 ($1): $SAFETY_TOOL"
+  "$SAFETY_TOOL" "$1" || die "안전 점검 실패 ($1). 여기까지 바뀐 것: 위 기록 참고"
+}
 
 echo "B2 승격 $([ $DRY = 1 ] && echo 미리보기 || echo 실제 실행), 시작 $(TZ=Asia/Seoul date '+%F %T KST')"
 
@@ -72,6 +123,8 @@ r3=$("${SSH[@]}" db-b2 'cd /tmp && sudo -n runuser -u postgres -- pgbackrest --s
 echo "AWS(repo3): ${r3:-확인 실패}"
 kc get deploy jammy-platform-instruction-api >/dev/null || die "cp-b2 쿠버네티스 접속 실패"
 echo "B 쿠버네티스: $(kc get nodes --no-headers | awk '{print $1"="$2}' | xargs)"
+echo "B Flux: $(flux_summary kxb)"
+echo "A Flux: $(flux_summary kxa) (A가 죽었으면 조회 실패가 정상)"
 [ -f "$LEASE_CTL" ] || die "lease_ctl.py 없음: $LEASE_CTL (LEASE_CTL로 경로 지정)"
 lease_login || die "operator 역할 로그인 실패 (jammy-operator 프로필·MFA 확인)"
 lease_state || die "lease 조회 실패"
@@ -86,10 +139,12 @@ fi
 if [ $DRY = 1 ]; then
   step "1~7 (미리보기)"
   plan "사람 승인: 'B로 승격' 입력"
+  plan "B Flux 멈춤(Kustomization·HelmRelease)과 이미 시작된 적용이 끝날 때까지 기다림(최대 5분, 못 멈추거나 안 끝나면 여기서 멈춤), A Flux는 닿으면 멈춤"
+  plan "안전 점검 도구 (${SAFETY_TOOL:-아직 연결 안 됨, 건너뜀})"
   plan "lease 인수: holder A→B, epoch $L_EPOCH→$((L_EPOCH + 1)) (operator MFA)"
   plan "db-b2 승격(pg_promote), 쓰기 확인, 복제 설정 지우기"
   plan "AWS로 WAL 보내기 검사(pgbackrest check), 새 전체 백업 시작"
-  plan "dispatcher·processor·archiver-b 0→1, ingest-b·instruction-api 다시 시작, 준비될 때까지 기다림"
+  plan "dispatcher·processor·archiver-b 0→1, ingest-b·instruction-api 다시 시작, 앱 4개 준비 기다림 (archiver-b는 실패해도 '보관 미완료'로 진행)"
   plan "지시 API 응답 확인 ($B_API, 서명 없이 401이면 정상)"
   echo; echo "미리보기 끝. 바뀐 것 없음. 기록: $LOG"; exit 0
 fi
@@ -97,6 +152,15 @@ fi
 step "1 사람 승인"
 read -r -p '정말 B로 넘기려면 "B로 승격" 이라고 입력: ' ans </dev/tty
 [ "$(trim "$ans")" = "B로 승격" ] || die "입력이 달라서 멈춤 (아무것도 안 바뀜)"
+
+step "1b Flux 멈춤"
+flux_suspend B kxb || die "B Flux 멈춤 실패 (lease·DB는 아직 안 바뀜). cp-b2에서 Flux 객체 상태 확인"
+echo "B Flux 멈춤: $(flux_summary kxb)"
+flux_settle B kxb || die "B Flux 적용이 안 끝남 (lease·DB는 아직 안 바뀜). 끝난 뒤 다시 실행"
+if flux_suspend A kxa 2>/dev/null; then FLUX_A="멈춤"; flux_settle A kxa || FLUX_A="멈춤 (적용 진행 중이었음, rejoin 전에 확인)"; else FLUX_A="못 멈춤 (A 안 닿음, rejoin 때 멈춤)"; fi
+echo "A Flux: $FLUX_A"
+echo "멈춘 목록: $FLUX_STATE/flux-suspended-{A,B}.txt (A 복귀 뒤 a-failback.sh flux-resume으로 다시 켬)"
+safety_check before-takeover
 
 step "2 lease 인수"
 if [ "$L_HOLDER" = B ]; then
@@ -128,9 +192,16 @@ step "5 B 앱"
 # 평소 0인 앱: dispatcher(발송), processor(계량 처리, raw-b → DB), archiver-b(Garage 보관)
 kc scale deploy/jammy-platform-dispatcher deploy/jammy-platform-processor deploy/jammy-platform-archiver-b --replicas=1
 kc rollout restart deploy/jammy-platform-ingest-b deploy/jammy-platform-instruction-api
-for d in jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b jammy-platform-ingest-b jammy-platform-instruction-api; do
+# 계량 저장·지시에 꼭 필요한 4개만 기다림. 보관기는 늦어도 인수를 막지 않음 (12/19 archiver-b 503으로 멈춘 일)
+for d in jammy-platform-dispatcher jammy-platform-processor jammy-platform-ingest-b jammy-platform-instruction-api; do
   kc rollout status deploy/$d --timeout=180s || die "$d 준비 안 됨"
 done
+if kc rollout status deploy/jammy-platform-archiver-b --timeout=180s; then
+  ARCHIVE="정상 (archiver-b 준비됨)"
+else
+  ARCHIVE="보관 미완료 (archiver-b 준비 안 됨, 계량은 raw-b에 쌓임. 나중에 확인)"
+  echo "경고: $ARCHIVE"
+fi
 
 step "6 지시 API 확인"
 code=$("${SSH[@]}" cp-b2 "curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST -H 'Content-Type: application/json' -d '{}' $B_API" || true)
@@ -143,5 +214,7 @@ step "7 기록"
 echo "전체 걸린 시간: $(( $(date +%s) - T0 ))초"
 echo "lease: holder=B epoch=$L_EPOCH"
 echo "B에 없는 데이터: $LAST KST 이후"
+echo "보관: $ARCHIVE"
+echo "Flux: B $(flux_summary kxb), A $FLUX_A (A 복귀 끝나면 a-failback.sh flux-resume)"
 echo "A가 돌아오면: A 앱을 켜기 전에 db-main을 db-b2의 복제본으로 다시 만들 것 (주 DB 두 개 방지)"
 echo "기록: $LOG"

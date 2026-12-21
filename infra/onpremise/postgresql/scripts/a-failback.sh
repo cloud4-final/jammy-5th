@@ -3,6 +3,9 @@
 # WSL에서 실행. 두 단계로 나눠서 따로 실행함
 #   a-failback.sh rejoin     [--dry-run]  1단계: A를 조용히 시키고, A DB 3대를 B 뒤에 붙임 (B는 계속 운영)
 #   a-failback.sh switchover [--dry-run]  2단계: 점검 시간에 주 DB를 db-main으로 되돌림 (몇 분 저장 멈춤)
+#   a-failback.sh flux-resume [--dry-run] 3단계: 앱 개수·복제 확인 뒤 스크립트가 멈춘 Flux를 다시 켬 (처음에는 사람이 따로 실행)
+# Flux: rejoin은 A 앱을 줄이기 전에 A Flux를 멈춤, switchover는 A·B Flux가 멈춰 있는지 확인(안 멈췄으면 멈춤)
+# B 마지막 시간 봉인: switchover에서 raw-b processor 0 확인 뒤·lease 전환 전에 시도. 실패하면 "봉인 미완료"로 남기고 복귀는 계속
 # 사람 승인: rejoin 전 "A 붙이기", switchover 전 "A로 복귀" (승인 뒤 lease A 전환까지 이어서 진행, 단계 실패 시 멈춤)
 # switchover 순서: A 복제 확인 → B 입구 0·raw-b 비우기 → lease A → B 앱 0 → db-b2 종료 → 위치 비교 → db-main 승격 → A 앱 기동 → db-b2 재연결
 # lease A부터 db-main 승격까지 A dispatcher·processor는 0개 유지 (A DB가 아직 복제본이라 저장 실패 방지)
@@ -10,7 +13,7 @@
 set -euo pipefail
 
 MODE=${1:-}; DRY=0; [ "${2:-}" = "--dry-run" ] && DRY=1
-case "$MODE" in rejoin|switchover) ;; *) echo "사용: $0 rejoin|switchover [--dry-run]"; exit 2;; esac
+case "$MODE" in rejoin|switchover|flux-resume) ;; *) echo "사용: $0 rejoin|switchover|flux-resume [--dry-run]"; exit 2;; esac
 A_DBS=(db-main db-a1 db-a2)
 B_APPS=(jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b jammy-platform-ingest-b jammy-platform-instruction-api)
 B_OFF="jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b"   # 복귀 뒤 0으로 두는 B 앱
@@ -19,6 +22,11 @@ AUTO=$PGDATA/postgresql.auto.conf
 BIN=/usr/lib/postgresql/17/bin
 STATE=${LOG_DIR:-$HOME/dr-evidence/a-failback}
 LEASE_CTL=${LEASE_CTL:-$HOME/jammy-5th/infra/aws/scripts/lease_ctl.py}
+SAFETY_TOOL=${SAFETY_TOOL:-}      # DR 안전 점검 도구 (정해지면 경로 지정, 비어 있으면 건너뜀)
+FLUX_STATE=${FLUX_STATE:-$HOME/dr-evidence}   # 스크립트가 멈춘 Flux 객체 목록 (b2-promote와 같이 씀)
+SEAL_PROFILE=${SEAL_PROFILE:-solar}
+SEAL_OWNER=${SEAL_OWNER:-ingest-b}   # 봉인 대상 = 멈춘 B 수신기의 INSTANCE_ID
+A_REQUIRED=${A_REQUIRED:-"jammy-platform-dispatcher jammy-platform-processor jammy-platform-ingest-a1 jammy-platform-ingest-a2 jammy-platform-instruction-api"}   # flux-resume 때 1개 이상 준비돼야 하는 A 앱
 MAX_LAG=${MAX_LAG:-16777216}   # db-main이 db-b2보다 이만큼(바이트) 이상 뒤처지면 복귀 안 함
 mkdir -p "$STATE"
 LOG="$STATE/$MODE-$(date +%Y%m%d-%H%M%S)$([ $DRY = 1 ] && echo -dry || true).txt"
@@ -34,6 +42,63 @@ pq() { "${SSH[@]}" "$1" 'cd /tmp && sudo -n runuser -u postgres -- psql -d jammy
 rs() { local h=$1; shift; "${SSH[@]}" "$h" "cd /tmp && $*"; }
 ka() { "${SSH[@]}" cp-a1 sudo -n k3s kubectl -n jammy "$@" </dev/null; }
 kb() { "${SSH[@]}" cp-b2 sudo -n k3s kubectl -n jammy "$@" </dev/null; }
+kbi() { "${SSH[@]}" cp-b2 "sudo -n k3s kubectl -n jammy $(printf '%q ' "$@")"; }   # 표준입력을 넘김
+# 네임스페이스를 정하지 않는 kubectl (Flux 객체용). 인자는 원격에서 그대로 쓰이게 따옴표 처리
+kxa() { "${SSH[@]}" cp-a1 "sudo -n k3s kubectl $(printf '%q ' "$@")" </dev/null; }
+kxb() { "${SSH[@]}" cp-b2 "sudo -n k3s kubectl $(printf '%q ' "$@")" </dev/null; }
+FLUX_KINDS="kustomizations.kustomize.toolkit.fluxcd.io helmreleases.helm.toolkit.fluxcd.io"
+# 종류 네임스페이스 이름 suspend(true|false) 한 줄씩
+flux_list() { # kxa|kxb
+  local k out
+  for k in $FLUX_KINDS; do
+    out=$($1 get "$k" -A --no-headers -o custom-columns=NS:.metadata.namespace,N:.metadata.name,S:.spec.suspend) || return 1
+    awk -v k="$k" 'NF{print k, $1, $2, ($3=="true"?"true":"false")}' <<<"$out"
+  done
+}
+flux_summary() { # kxa|kxb → "멈춤 n/전체 m" 또는 조회 실패
+  local l; l=$(flux_list "$1" 2>/dev/null) || { echo "조회 실패"; return 0; }
+  echo "멈춤 $(grep -c ' true$' <<<"$l" || true)/전체 $(grep -c . <<<"$l" || true)"
+}
+# 켜져 있는 Flux 객체를 모두 멈추고 목록을 남김. Kustomization 먼저(HelmRelease를 Git 값으로 되돌리지 못하게)
+flux_suspend() { # A|B, kxa|kxb
+  local site=$1 kx=$2 list k ns n st
+  list=$(flux_list "$kx") || return 1
+  [ -n "$list" ] || return 1
+  mkdir -p "$FLUX_STATE"
+  while read -r k ns n st; do
+    [ "$st" = true ] && continue
+    $kx -n "$ns" patch "$k" "$n" --type=merge -p '{"spec":{"suspend":true}}' >/dev/null || return 1
+    echo "$k $ns $n" >> "$FLUX_STATE/flux-suspended-$site.txt"
+  done <<<"$list"
+  list=$(flux_list "$kx") || return 1
+  ! grep -q ' false$' <<<"$list"
+}
+# 멈춘 뒤에도 이미 시작된 적용(Helm upgrade 등)은 끝까지 감. 그게 끝나야 앱 개수를 바꿔도 되돌려지지 않음
+flux_settle() { # A|B, kxa|kxb → 진행 중인 적용이 없을 때까지 최대 300초
+  local site=$1 kx=$2 busy i
+  for i in $(seq 1 60); do
+    busy=$($kx get helmreleases.helm.toolkit.fluxcd.io,kustomizations.kustomize.toolkit.fluxcd.io -A -o json 2>/dev/null \
+      | jq -r '.items[] | select(any(.status.conditions[]?; (.type=="Reconciling" and .status=="True") or (.type=="Ready" and .status=="Unknown"))) | "\(.kind)/\(.metadata.namespace)/\(.metadata.name)"' 2>/dev/null) || busy="조회 실패"
+    [ -z "$busy" ] && { echo "$site Flux: 진행 중인 적용 없음"; return 0; }
+    [ "$i" = 1 ] && echo "$site Flux 적용 진행 중, 끝날 때까지 기다림: $(tr '\n' ' ' <<<"$busy")"
+    sleep 5
+  done
+  echo "$site Flux 적용이 5분 넘게 안 끝남: $(tr '\n' ' ' <<<"$busy")"; return 1
+}
+safety_check() { # 단계 이름
+  if [ -z "$SAFETY_TOOL" ]; then echo "안전 점검 도구: 아직 연결 안 됨, 건너뜀 ($1)"; return 0; fi
+  echo "안전 점검 ($1): $SAFETY_TOOL"
+  "$SAFETY_TOOL" "$1" || die "안전 점검 실패 ($1). 여기까지 바뀐 것: 위 기록 참고"
+}
+# raw-b 소비자의 대기+미ACK 수 (조회 실패면 ?)
+js_pending() { # processor|archiver
+  "${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null \
+    | jq -r --arg c "$1" '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .consumer_detail[]? | select(.name==$c) | (.num_pending+.num_ack_pending)][0] // "?"' 2>/dev/null || echo '?'
+}
+js_last_seq() {
+  "${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true"' </dev/null \
+    | jq -r '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .state.last_seq][0] // empty' 2>/dev/null
+}
 trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$1"; }
 approve() { read -r -p "계속하려면 \"$1\" 이라고 입력: " ans </dev/tty; [ "$(trim "$ans")" = "$1" ] || die "입력이 달라서 멈춤"; }
 # 지정한 클러스터(ka/kb)에서 이름이 맞는 Pod가 0개가 될 때까지 최대 2분 기다림
@@ -85,7 +150,153 @@ wait_stream() { # 받는 서버, 기다릴 초
   done; return 1
 }
 
+# ---------- B 마지막 시간 봉인 ----------
+# 이 시간 범위의 첫·마지막 raw-b 순번(first_seq·final_seq). 구하는 방법이 정해지면 여기를 채움 (다정 확인 대기)
+# 성공하면 "첫 마지막" 출력, 못 구하면 1
+seal_seq_bounds() { # 시간(UTC, 예 2026-12-19T03:00:00Z)
+  return 1
+}
+# 보관기 설정(이미지·환경·인증)을 그대로 복사한 일회성 Job으로 archiver seal 실행. 성공이면 0
+seal_job() { # 시간, 근거 파일
+  local hour=$1 ev=$2 name dep spec i st out
+  name="archiver-seal-$(date +%m%d%H%M%S)"
+  kbi create configmap "$name" --from-file=evidence.json=/dev/stdin < "$ev" >/dev/null || return 1
+  dep=$(kb get deploy jammy-platform-archiver-b -o json) || return 1
+  spec=$(jq --arg n "$name" --arg h "$hour" --arg p "$SEAL_PROFILE" --arg o "$SEAL_OWNER" '
+    {apiVersion:"batch/v1", kind:"Job", metadata:{name:$n, namespace:"jammy", labels:{"jammy.dr/seal":"true"}},
+     spec:{backoffLimit:0, ttlSecondsAfterFinished:604800, template:(.spec.template
+       | .spec.restartPolicy="Never"
+       | .spec.volumes=((.spec.volumes // []) + [{name:"seal-evidence", configMap:{name:$n}}])
+       | .spec.containers=[.spec.containers[0]
+           | .command=["/archiver"]
+           | .args=["seal","-profile",$p,"-owner",$o,"-hour",$h,"-evidence","/seal/evidence.json"]
+           | del(.livenessProbe, .readinessProbe, .startupProbe)
+           | .volumeMounts=((.volumeMounts // []) + [{name:"seal-evidence", mountPath:"/seal", readOnly:true}])])}}' <<<"$dep") || return 1
+  kbi apply -f - <<<"$spec" >/dev/null || return 1
+  echo "봉인 Job: $name"
+  st='?'; for i in $(seq 1 60); do
+    st=$(kb get job "$name" -o jsonpath='{.status.succeeded}/{.status.failed}' 2>/dev/null) || st='?'
+    case "$st" in 1/*|*/1) break;; esac; sleep 5
+  done
+  out=$(kb logs "job/$name" --tail=20 2>/dev/null) || out=""
+  echo "$out" | sed 's/^/  seal: /'
+  kb delete configmap "$name" >/dev/null 2>&1 || true
+  case "$st" in 1/*) grep -qE '"created":(true|false)' <<<"$out";; *) return 1;; esac
+}
+# 순서: 보관 대기 0 → archiver-b 끄기 → db-b2에서 근거 만들기 → 봉인. 어떤 실패도 복귀를 멈추지 않음 (SEAL_RESULT에 남김)
+seal_last_hour() { # 복귀 이름, lease epoch, B 입구가 사라진 시각(UTC)
+  local fid=$1 epoch=$2 gone=$3 ap='?' i left hour ids rows hash last bounds first final ev
+  for i in $(seq 1 24); do ap=$(js_pending archiver); [ "$ap" = 0 ] && break; sleep 5; done
+  if [ "$ap" != 0 ]; then SEAL_RESULT="봉인 미완료: B 보관 대기 $ap (2분 안에 안 비워짐)"; return 1; fi
+  kb scale deploy jammy-platform-archiver-b --replicas=0 >/dev/null || { SEAL_RESULT="봉인 미완료: archiver-b 끄기 실패"; return 1; }
+  left=x; for i in $(seq 1 24); do
+    left=$(kb get pods --no-headers 2>/dev/null | grep -c '^jammy-platform-archiver-b-' || true); [ "$left" = 0 ] && break; sleep 5
+  done
+  [ "$left" = 0 ] || { SEAL_RESULT="봉인 미완료: archiver-b Pod가 안 사라짐"; return 1; }
+  echo "B 보관 대기 0, archiver-b 멈춤"
+  hour=$(pq db-b2 "select coalesce(to_char(date_trunc('hour', max(event_time) at time zone 'UTC'), 'YYYY-MM-DD\"T\"HH24:00:00\"Z\"'), '') from jammy.raw_events where ingest_id='$SEAL_OWNER' and profile='$SEAL_PROFILE' and received_at > now() - interval '3 days'") || hour=""
+  [ -n "$hour" ] || { SEAL_RESULT="봉인 미완료: db-b2에서 $SEAL_OWNER 계량을 못 찾음"; return 1; }
+  ids=$(pq db-b2 "select distinct event_id from jammy.raw_events where ingest_id='$SEAL_OWNER' and profile='$SEAL_PROFILE' and event_time >= '$hour'::timestamptz and event_time < '$hour'::timestamptz + interval '1 hour'" | LC_ALL=C sort) || ids=""
+  rows=$(grep -c . <<<"$ids" || true)
+  hash=$(printf '%s\n' "$ids" | sha256sum | awk '{print $1}')
+  last=$(js_last_seq)
+  ev="$STATE/seal-evidence-$fid.json"
+  if bounds=$(seal_seq_bounds "$hour"); then read -r first final <<<"$bounds"; else first=0; final=0; fi
+  jq -n --arg fid "$fid" --argjson epoch "$epoch" --arg gone "$gone" --argjson last "${last:-0}" \
+    --argjson first "$first" --argjson final "$final" --argjson rows "$rows" --arg hash "$hash" \
+    '{failback_id:$fid, lease_epoch:$epoch, ingest_gone_at:$gone, stream:"raw-b", stream_last_seq:$last,
+      first_seq:$first, final_seq:$final, rows:$rows, event_ids_sha256:$hash}' > "$ev" || { SEAL_RESULT="봉인 미완료: 근거 파일 만들기 실패"; return 1; }
+  echo "봉인 근거: $ev (시간 $hour UTC, $rows행, 마지막 순번 ${last:-?})"
+  if [ "$first" = 0 ]; then SEAL_RESULT="봉인 미완료: 순번 범위 구하는 방법 대기, 근거 초안 $ev"; return 1; fi
+  if seal_job "$hour" "$ev"; then SEAL_RESULT="봉인 완료 ($hour UTC, $rows행)"; return 0; fi
+  SEAL_RESULT="봉인 미완료: archiver seal 실패, 근거 $ev (위 seal 로그 확인)"; return 1
+}
+
 echo "A 복귀 $MODE $([ $DRY = 1 ] && echo 미리보기 || echo 실제 실행), 시작 $(TZ=Asia/Seoul date '+%F %T KST')"
+
+# ---------- flux-resume ----------
+if [ "$MODE" = flux-resume ]; then
+  step "0 확인"
+  m=$(pq db-main "select pg_is_in_recovery()" 2>/dev/null || echo 접속안됨)
+  echo "db-main 복제본 여부: $m (f=주 DB여야 함)"
+  reps=$(pq db-main "select coalesce(string_agg(application_name||'='||state, ' ' order by 1),'없음') from pg_stat_replication" 2>/dev/null || echo 조회실패)
+  echo "db-main 복제본: $reps"
+  echo "A 앱(원하는/준비): $(ka get deploy --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas,OK:.status.readyReplicas 2>/dev/null | awk '{printf "%s=%s/%s ", $1, $2, ($3=="<none>"?0:$3)}' || echo 조회실패)"
+  echo "B 앱(원하는/준비): $(kb get deploy --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas,OK:.status.readyReplicas 2>/dev/null | awk '{printf "%s=%s/%s ", $1, $2, ($3=="<none>"?0:$3)}' || echo 조회실패)"
+  notready=$(ka get deploy --no-headers -o custom-columns=R:.spec.replicas,OK:.status.readyReplicas 2>/dev/null | awk '{ok=($2=="<none>"?0:$2); if ($1!=ok) n++} END{print n+0}' || echo 조회실패)
+  # 0/0도 "준비됨"으로 세지 않도록: 필수 앱은 1개 이상 준비, 복귀 때 보관한 개수가 있으면 그 개수와 같아야 함
+  acur=$(ka get deploy --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas,OK:.status.readyReplicas 2>/dev/null || echo 조회실패)
+  asaved=$(ls -t "$STATE"/a-replicas.done-*.txt "$STATE"/a-replicas.txt 2>/dev/null | head -1 || true)
+  abad=$(awk -v req="$A_REQUIRED" 'BEGIN{n=split(req,q," "); for(i=1;i<=n;i++) need[q[i]]=1}
+    FILENAME!="-" {want[$1]=$2; next}
+    {ok=($3=="<none>"?0:$3); cur[$1]=ok
+     if (($1 in need) && ok<1) bad=bad" "$1"=0개"
+     if (($1 in want) && (want[$1]!=$2 || ok!=want[$1])) bad=bad" "$1"="$2"/"ok"(보관 "want[$1]")"}
+    END{for (k in need) if (!(k in cur)) bad=bad" "k"=없음"; print (bad==""?"없음":bad)}' "${asaved:-/dev/null}" - <<<"$acur")
+  echo "A 필수 앱(${A_REQUIRED// /,}) 0개 또는 보관 개수와 다른 앱: $abad (기준 파일: ${asaved:-없음})"
+  boff=$(kb get deploy jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b --no-headers -o custom-columns=R:.spec.replicas 2>/dev/null | awk '$1!=0{n++} END{print n+0}' || echo 조회실패)
+  echo "A 준비 안 된 앱: $notready, B에서 0이 아닌 dispatcher·processor·archiver-b: $boff"
+  for site in A B; do
+    f="$FLUX_STATE/flux-suspended-$site.txt"
+    echo "$site Flux: $([ $site = A ] && flux_summary kxa || flux_summary kxb), 스크립트가 멈춘 것: $( [ -s "$f" ] && sort -u "$f" | wc -l || echo 0)개"
+  done
+  ok=t
+  [ "$m" = f ] || ok=f
+  for a in db_a1 db_a2 db_b2; do grep -q "$a=streaming" <<<"$reps" || ok=f; done
+  [ "$notready" = 0 ] && [ "$boff" = 0 ] && [ "$abad" = 없음 ] || ok=f
+  if [ $DRY = 1 ]; then
+    plan "위 확인이 모두 맞으면 승인 'Flux 재개' 뒤 목록의 HelmRelease → Kustomization 순서로 다시 켜고, 재개 뒤 새로 적용된 Ready만 인정 (하나라도 실패하면 종료 코드 1) (지금 판정: $([ $ok = t ] && echo 통과 || echo 불통과))"
+    echo; echo "미리보기 끝. 바뀐 것 없음. 기록: $LOG"; exit 0
+  fi
+  [ $ok = t ] || die "앱 개수나 복제가 아직 맞지 않음. Flux는 멈춘 그대로"
+  step "1 사람 승인"; approve "Flux 재개"
+  step "2 Flux 다시 켜기"
+  # 멈춰 있던 객체에는 예전 Ready=True가 그대로 남아 있음. 그래서 Ready만 보면 안 됨:
+  # 재개 뒤 새 적용 요청(requestedAt)을 넣고, Flux가 그 요청과 새 generation을 처리했다고 기록한 뒤의 Ready만 믿음
+  token=$(date -u +%Y-%m-%dT%H:%M:%SZ)-resume
+  fail=0
+  for site in A B; do
+    f="$FLUX_STATE/flux-suspended-$site.txt"; kx=kxa; [ $site = B ] && kx=kxb
+    [ -s "$f" ] || { echo "$site: 스크립트가 멈춘 Flux 없음"; continue; }
+    mapfile -t objs < <(sort -u "$f" | sort -k1,1)   # helmreleases가 kustomizations보다 앞
+    for o in "${objs[@]}"; do
+      read -r k ns n <<<"$o"
+      if $kx -n "$ns" patch "$k" "$n" --type=merge -p '{"spec":{"suspend":false}}' >/dev/null \
+         && $kx -n "$ns" annotate "$k" "$n" --overwrite "reconcile.fluxcd.io/requestedAt=$token" >/dev/null; then
+        echo "$site 재개: $k $ns/$n"
+      else
+        echo "실패: $site $k $ns/$n 재개 안 됨"; fail=1
+      fi
+    done
+    bad=""
+    for i in $(seq 1 60); do
+      bad=""
+      for o in "${objs[@]}"; do
+        read -r k ns n <<<"$o"
+        st=$($kx -n "$ns" get "$k" "$n" -o json 2>/dev/null | jq -r --arg t "$token" '
+          if .spec.suspend == true then "멈춤"
+          elif (.status.observedGeneration // -1) != .metadata.generation then "새 설정 처리 전"
+          elif (.status.lastHandledReconcileAt // "") != $t then "재개 요청 처리 전"
+          elif ([.status.conditions[]? | select(.type=="Ready") | .status][0] // "") != "True" then "Ready 아님"
+          else "ok" end' 2>/dev/null || echo "조회 실패")
+        [ "$st" = ok ] || bad="$bad $n($st)"
+      done
+      [ -z "$bad" ] && break; sleep 5
+    done
+    if [ -z "$bad" ]; then
+      echo "$site Flux 모두 Ready (재개 뒤 새로 적용된 것 확인)"; mv "$f" "${f%.txt}.done-$(date +%m%d-%H%M).txt"
+    else
+      echo "실패: $site Flux 5분 안에 준비 안 됨:$bad. 목록 $f 그대로 둠"; fail=1
+    fi
+    $kx get kustomizations.kustomize.toolkit.fluxcd.io -A --no-headers -o custom-columns=N:.metadata.name,REV:.status.lastAppliedRevision 2>/dev/null | sed "s/^/  $site Git 반영: /" || true
+  done
+  step "3 기록"
+  echo "Flux: A $(flux_summary kxa), B $(flux_summary kxb)"
+  echo "확인 남음: 앱 개수가 Git 값과 같은지 (Flux가 바꾼 앱이 있으면 위 개수와 비교)"
+  echo "전체 걸린 시간: $(( $(date +%s) - T0 ))초, 기록: $LOG"
+  [ "$fail" = 0 ] || die "Flux 재개가 다 끝나지 않음 (위 '실패' 줄 확인). 고친 뒤 '$0 flux-resume' 다시 실행"
+  exit 0
+fi
 
 step "0 검사"
 b2role=$(pq db-b2 "select pg_is_in_recovery()") || die "db-b2 접속 실패"
@@ -102,6 +313,7 @@ if [ "$MODE" = rejoin ]; then
   if [ $DRY = 1 ]; then
     step "1~4 (미리보기)"
     plan "승인 'A 붙이기'"
+    plan "A Flux 멈춤 (지금 $(flux_summary kxa)), 진행 중인 적용이 끝날 때까지 기다림. 못 멈추거나 안 끝나면 A 앱을 줄이지 않고 멈춤"
     plan "A 앱 개수를 $STATE/a-replicas.txt에 적고 모두 0으로, db-main·a1·a2 PostgreSQL 멈춤"
     plan "db-main에만 있던 데이터 범위 기록, db-main 폴더를 옆에 복사해 둠, 세 대의 접속 설정 파일 보관"
     plan "AWS(repo3)에서 세 대를 바뀐 부분만 다시 받음(--delta, 복제본으로)"
@@ -111,6 +323,10 @@ if [ "$MODE" = rejoin ]; then
   step "1 사람 승인"; approve "A 붙이기"
 
   step "2 A 조용히 시키기"
+  # Flux가 켜져 있으면 줄인 A 앱을 Git 값으로 다시 켤 수 있음 → 반드시 먼저 멈춤
+  flux_suspend A kxa || die "A Flux 멈춤 실패. A 앱은 그대로 (cp-a1에서 Flux 상태 확인)"
+  flux_settle A kxa || die "A Flux 적용이 안 끝남. A 앱은 그대로 (끝난 뒤 다시 실행)"
+  echo "A Flux 멈춤: $(flux_summary kxa)"
   [ -s "$STATE/a-replicas.txt" ] || ka get deploy --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/a-replicas.txt"
   echo "A 앱 원래 개수 보관: $STATE/a-replicas.txt"
   ka scale deploy --all --replicas=0 >/dev/null || die "A 앱 0으로 줄이기 실패 (cp-a1 접속 확인)"
@@ -160,6 +376,7 @@ REP=$(pq db-b2 "select coalesce(max(state||' '||pg_wal_lsn_diff(pg_current_wal_l
 echo "db-main 복제 상태(상태 뒤처진바이트): $REP"
 if pods=$(ka get pods --no-headers 2>/dev/null); then apods=$(grep -cE "^($A_CORE)" <<<"$pods" || true); else apods=조회실패; fi
 echo "A dispatcher·processor·ingest·지시 API Pod: ${apods}개 (0이어야 함)"
+echo "Flux: A $(flux_summary kxa), B $(flux_summary kxb) (안 멈춘 게 있으면 승인 뒤 멈춤)"
 [ -f "$LEASE_CTL" ] || die "lease_ctl.py 없음: $LEASE_CTL (LEASE_CTL로 경로 지정)"
 if lease_login && lease_state; then
   echo "lease: holder=$L_HOLDER epoch=$L_EPOCH 만료 후 ${L_PAST}초 (음수=유효)"
@@ -169,15 +386,19 @@ fi
 if [ $DRY = 1 ]; then
   step "1~8 (미리보기)"
   plan "승인 'A로 복귀' 1번, 이후 자동 진행 (단계 실패 시 멈춤)"
+  plan "A·B Flux가 모두 멈췄는지 확인, 안 멈춘 것은 멈춤, 진행 중인 적용이 끝날 때까지 기다림 (못 멈추거나 5분 넘으면 여기서 멈춤)"
+  plan "안전 점검 도구 (${SAFETY_TOOL:-아직 연결 안 됨, 건너뜀})"
   plan "B 입구 닫기: ingest-b 0, Pod 0개 확인 (최대 60초)"
   plan "raw-b processor 남은 것 0 확인 (최대 60초). 0이 아니면 lease 전환 안 하고 ingest-b 원래대로"
+  plan "B 마지막 시간 봉인 ($SEAL_OWNER, $SEAL_PROFILE): 보관 대기 0 → archiver-b 끄기 → db-b2로 근거 → archiver seal. 실패하면 '봉인 미완료'로 남기고 계속"
   plan "lease 전환: holder B→A, epoch $L_EPOCH→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
   plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인"
   plan "db-b2 정상 종료, db-main이 마지막 기록까지 받았는지 확인"
   plan "db-main 승격"
   plan "A 앱 원래 개수로, A dispatcher의 lease 갱신과 jammy-a fence 해제 확인"
   plan "db-b2를 db-main 복제본으로 다시 켜기 (슬롯 db_b2), db-b2에 남은 슬롯 db_main 삭제, B는 dispatcher·processor·archiver-b 0·나머지 원래대로"
-  plan "site_lease_state jammy-b 행 holder=false 정리, 새 전체 백업 시작"
+  plan "site_lease_state jammy-b 행 holder=false 정리, 새 전체 백업 시작, 안전 점검(after-failback)"
+  plan "Flux는 멈춘 그대로 끝남. 확인 뒤 '$0 flux-resume'으로 다시 켬"
   echo; echo "미리보기 끝. 바뀐 것 없음. 기록: $LOG"; exit 0
 fi
 [ "$b2role" = f ] && [ "$mainrole" = t ] || die "db-b2가 주 DB이고 db-main이 복제본인 상태여야 함 (rejoin 먼저)"
@@ -188,12 +409,22 @@ read -r rstate rlag <<<"$REP"
 [ "$L_HOLDER" = A ] && echo "lease 이미 A (이전 실행에서 전환됨). 전환 단계는 건너뜀"
 step "1 사람 승인"; approve "A로 복귀"
 
+step "1b Flux 멈춤 확인"
+flux_suspend A kxa || die "A Flux 멈춤 실패 (아무것도 안 바뀜)"
+flux_suspend B kxb || die "B Flux 멈춤 실패 (아무것도 안 바뀜)"
+flux_settle A kxa || die "A Flux 적용이 안 끝남 (아무것도 안 바뀜)"
+flux_settle B kxb || die "B Flux 적용이 안 끝남 (아무것도 안 바뀜)"
+echo "Flux: A $(flux_summary kxa), B $(flux_summary kxb)"
+safety_check before-failback
+SEAL_RESULT="안 함 (lease가 이미 A였음)"
+
 step "2 lease A 전환"
 if [ "$L_HOLDER" = B ]; then
   lease_state && [ "$L_HOLDER" = B ] || die "승인 사이 lease가 바뀜: holder=$L_HOLDER (아무것도 안 바뀜)"
   # B 입구 먼저 닫고 남은 계량을 B processor가 다 넣은 뒤 lease 전환 (전환 뒤 B는 fence라 처리 못 함, 12/16 9건 미처리)
   [ -s "$STATE/b-replicas.txt" ] || kb get deploy "${B_APPS[@]}" --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/b-replicas.txt"
   IB=$(awk '$1=="jammy-platform-ingest-b"{print $2}' "$STATE/b-replicas.txt")
+  IA=$(awk '$1=="jammy-platform-archiver-b"{print $2}' "$STATE/b-replicas.txt")
   # 전환 중단 시 되돌리기: B가 주인이고 db-b2에 쓸 수 있으면 ingest-b 복구, 아니면 상태·조치를 남기고 멈춤
   # (set -e라도 여기 조회 실패로 꺼지지 않게 모든 조회에 || 처리)
   b_back() {
@@ -201,8 +432,9 @@ if [ "$L_HOLDER" = B ]; then
     if lease_state 2>/dev/null; then lh=$L_HOLDER; fi
     bw=$(pq db-b2 "select pg_is_in_recovery()::text || ' ' || coalesce((select fenced::text from jammy.site_lease_state where site_id='jammy-b'),'-')" 2>/dev/null) || bw=조회실패
     if [ "$lh" = B ] && [ "$bw" = "false false" ]; then
+      kb scale deploy jammy-platform-archiver-b --replicas="${IA:-1}" >/dev/null 2>&1 || why="$why, archiver-b 복구 실패"
       if kb scale deploy jammy-platform-ingest-b --replicas="${IB:-1}" >/dev/null 2>&1; then
-        die "$why. lease 전환 중단, ingest-b 원래대로 ${IB:-1}개, B 계속 주인"
+        die "$why. lease 전환 중단, ingest-b ${IB:-1}개·archiver-b ${IA:-1}개로 되돌림, B 계속 주인"
       fi
       why="$why, ingest-b 복구 명령도 실패"
     fi
@@ -217,13 +449,16 @@ if [ "$L_HOLDER" = B ]; then
     [ "$ip" = 0 ] && break; sleep 5
   done
   [ "$ip" = 0 ] || b_back "ingest-b Pod 종료 확인 안 됨 (남은 Pod $ip)"
+  GONE=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
   echo "ingest-b Pod 0개: B로 새 계량 안 들어감 (송신기는 A 입구가 뜰 때까지 재시도)"
   np='?'; for i in $(seq 1 12); do
-    np=$("${SSH[@]}" js-b1 'curl -s "http://127.0.0.1:8222/jsz?streams=true&consumers=true"' </dev/null | jq -r '[.account_details[]?.stream_detail[]? | select(.name=="raw-b") | .consumer_detail[]? | select(.name=="processor") | (.num_pending+.num_ack_pending)][0] // "?"' 2>/dev/null) || np='?'
+    np=$(js_pending processor)
     [ "$np" = 0 ] && break; sleep 5
   done
   echo "raw-b processor 남은 것: $np (0이면 B 계량 모두 DB 반영)"
   [ "$np" = 0 ] || b_back "B 계량 반영 확인 안 됨 (남은 것 ${np:-?})"
+  # B 마지막 시간 봉인 (lease 전환 전, B 입구·보관기가 멈춘 상태에서). 실패해도 복귀는 계속
+  if seal_last_hour "$(basename "$LOG" .txt)" "$L_EPOCH" "$GONE"; then echo "$SEAL_RESULT"; else echo "경고: $SEAL_RESULT (복귀는 계속)"; fi
   lease switch --holder B --to A --epoch "$L_EPOCH" --expired --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" \
     || b_back "lease 전환 실패 또는 시간 초과"
   lease_state && [ "$L_HOLDER" = A ] || b_back "전환 뒤 lease A 확인 안 됨"
@@ -284,6 +519,9 @@ echo "site_lease_state: $(pq db-main "select string_agg(site_id||' holder='||hol
 
 step "8 백업, 기록"
 rs db-main "sudo -n systemctl start --no-block pgbackrest-backup@full.service" && echo "새 전체 백업 시작 (repo2·repo3)"
+safety_check after-failback
+echo "B 마지막 시간 봉인: $SEAL_RESULT"
+echo "Flux: A $(flux_summary kxa), B $(flux_summary kxb) (멈춘 그대로. 앱 개수·복제 확인 뒤 '$0 flux-resume')"
 echo "확인 남음: 첫 신규 지시 ACK (commands acked), A 큐 해소, 백업 완료, B 체류 계량 재주입 후 누락·중복 0"
 echo "전체 걸린 시간: $(( $(date +%s) - T0 ))초, 기록: $LOG"
 mv "$STATE/a-replicas.txt" "$STATE/a-replicas.done-$(date +%m%d-%H%M).txt"; mv "$STATE/b-replicas.txt" "$STATE/b-replicas.done-$(date +%m%d-%H%M).txt"
