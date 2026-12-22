@@ -216,16 +216,17 @@ resource "aws_lambda_function" "operator_ui" {
 
   environment {
     variables = {
-      AWS_LAMBDA_EXEC_WRAPPER      = "/opt/bootstrap"
-      AWS_LWA_PORT                 = "8080"
-      AWS_LWA_READINESS_CHECK_PATH = "/"
-      HTTP_PORT                    = "8080"
-      DASHBOARD_USERS_FILE         = "secretsmanager://jammy/dashboard-users"
-      DASHBOARD_HMAC_SECRET        = "secretsmanager://jammy/dashboard-hmac"
-      DASHBOARD_READ_URL           = local.dashboard_edge_origin
-      DASHBOARD_SNAPSHOT_PREFIX    = "s3://${local.portal_bucket_name}/snapshot/"
-      DASHBOARD_PUBLIC_ORIGIN      = local.dashboard_origin
-      INSTRUCTION_API_URL          = local.dashboard_edge_origin
+      AWS_LAMBDA_EXEC_WRAPPER       = "/opt/bootstrap"
+      AWS_LWA_PORT                  = "8080"
+      AWS_LWA_READINESS_CHECK_PATH  = "/healthz"
+      HTTP_PORT                     = "8080"
+      DASHBOARD_USERS_FILE          = "secretsmanager://jammy/dashboard-users"
+      DASHBOARD_HMAC_SECRET         = "secretsmanager://jammy/dashboard-hmac"
+      DASHBOARD_READ_URL            = local.dashboard_edge_origin
+      DASHBOARD_SNAPSHOT_PREFIX     = "s3://${local.portal_bucket_name}/snapshot/"
+      DASHBOARD_PUBLIC_ORIGIN       = local.dashboard_origin
+      DASHBOARD_PROXY_WRITE_ENABLED = tostring(var.operator_ui_writes_enabled)
+      INSTRUCTION_API_URL           = local.dashboard_edge_origin
     }
   }
 
