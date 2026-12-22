@@ -4,11 +4,33 @@
 
 ## 0. PR merge 순서
 
-jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나씩 merge한다.
+jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFront, 공개 상태) 순서로 하나씩 merge한다. #223, #224, #225, #226은 대체됐으므로 merge하지 않는다.
 
 - merge 전에 해당 PR의 base가 `main`인지 확인한다. 앞 PR을 merge하면 head branch가 삭제되고 다음 PR의 base가 `main`으로 바뀐다. base가 `main`이 아니면 merge하지 않는다.
 - **Create a merge commit**을 사용한다. squash merge는 다음 PR에 중복 commit과 충돌을 만든다.
 - merge는 apply를 실행하지 않는다.
+
+### 적용 순서
+
+1. 인증서와 작업 입력 준비(§1, §2).
+2. 비용 경보, files 보존, 원본 사본, B 게시자(§3~§5).
+3. `portal_foundation_enabled` 적용, secret 값 입력, A 거점 게시 확인.
+4. app image digest를 기록하고 `portal_web_enabled` 적용. origin 인증서, `portal.jammy.cloud`, SSE를 확인한다.
+5. 부하 시험 뒤 `public_status_enabled` 적용.
+
+### 홍석현 수동 입력
+
+| 입력 | 위치 |
+|---|---|
+| `site_public_cidrs`, `alert_email`, `slack_team_id`, `slack_channel_id` | `infra/aws/terraform.tfvars` |
+| 기능 flag, `portal_tenant_ids`, `portal_web_image` | `infra/aws/terraform.tfvars` |
+| `jammy/portal-users`, 선택 `jammy/portal-plants` 값 | `aws secretsmanager put-secret-value` |
+
+### rollback
+
+- 포털: `portal_web_enabled=false`를 적용한다. 거점 화면과 지시 제어 경로는 영향이 없다.
+- image: `portal_web_image`를 이전 digest로 되돌려 적용하고 relay에서 `relay-apply`를 실행한다.
+- 원본 사본: 거점 SOPS에서 archiver secondary를 끈다.
 
 ## 1. replayer-b 인증서 갱신
 
