@@ -25,6 +25,7 @@ locals {
   b1_read_prefixes = compact([
     "jammy-meter/jammy-a/recovery-test/mwgl-25/",
     var.b1_ops_prefix,
+    "jammy-meter/jammy-b/raw/profile=solar/dt=2026-12-19/hour=03/", # B 사본 첫 시험, 동결 예외 (#207)
   ])
 
   # 키 = 인증서 CN, 값 = 역할 이름
