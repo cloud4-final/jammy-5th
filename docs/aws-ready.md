@@ -128,10 +128,39 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
 
 ## 7. 운영 dashboard 읽기, 공개, 쓰기
 
-1. 앱의 #6 validator와 #10 proxy 지원 release를 준비한다. 거점 담당자는 A/B Read API와 `X-Jammy-As-Of`를 활성화하고 B의 실제 HelmRelease SOPS values에서 NodePort 30081을 연다. 차트 예시만 바꾼 상태로는 B가 계속 ClusterIP다. 두 edge에서 세 A 노드와 B 노드의 WG 주소로 30081을 확인한다.
+1. [jammy-application #137](https://github.com/cloud4-final/jammy-application/pull/137)(validator)과 [#141](https://github.com/cloud4-final/jammy-application/pull/141)(proxy)을 포함한 release를 준비한다. #141은 base가 `aws-ready/dashboard-base`이므로 #137과 [#138](https://github.com/cloud4-final/jammy-application/pull/138) merge 뒤 `main`으로 rebase하고 base를 바꿔 merge한다. B NodePort 예시는 [jammy-k8s #143](https://github.com/cloud4-final/jammy-k8s/pull/143)에 있다. 거점 담당자는 A/B Read API와 `X-Jammy-As-Of`를 활성화하고 B의 실제 HelmRelease SOPS values에서 NodePort 30081을 연다. 차트 예시만 바꾼 상태로는 B가 계속 ClusterIP다. 두 edge에서 세 A 노드와 B 노드의 WG 주소로 30081을 확인한다.
 2. `operator_ui_secrets_enabled=true`로 이름을 만든다. `jammy/dashboard-users`는 거점과 동일한 사용자-비밀번호 JSON map을 넣고, `jammy/dashboard-hmac`은 양 거점 instruction API가 dashboard에 사용하는 동일 키를 SecretString으로 넣는다. snapshot은 사용자 map의 첫 계정을 사용한다. 운영 인증 값은 Secrets Manager의 이전 버전으로 롤백할 수 있다.
+   `dashboard-users.json`은 `{"<user>":"<pw>"}` 형식이다. `dashboard-hmac`은 JSON이 아닌 평문 키다. Lambda는 SecretString을 그대로 키로 쓰므로 끝에 줄바꿈을 넣지 않는다.
+
+   ```sh
+   printf '%s' '<거점 dashboard HMAC 키>' > dashboard-hmac.txt
+   aws secretsmanager put-secret-value --secret-id jammy/dashboard-users --secret-string file://dashboard-users.json
+   aws secretsmanager put-secret-value --secret-id jammy/dashboard-hmac --secret-string file://dashboard-hmac.txt
+   ```
 3. release commit와 GHCR digest를 기록하고 `infra/aws/scripts/fetch_lambda.sh operator-dashboard sha256:<digest>`를 실행한다. 두 앱 digest와 운영 flags를 공유 state plan 입력에 함께 기록한다. `operator_ui_enabled=true`를 적용하되 공개와 쓰기 flag는 off로 둔다. S3 route table, Secrets Manager endpoint, edge private DNS 및 SG를 확인한다.
+   snapshot Lambda는 `reserved_concurrent_executions = 1`을 쓴다. apply 전 `aws lambda get-account-settings --query AccountLimit`로 동시 실행 한도를 확인한다. AWS는 비예약 동시 실행 100을 남겨야 예약을 허용하므로 §8까지 켜려면 `UnreservedConcurrentExecutions`가 102 이상이어야 한다. 부족하면 Service Quotas에서 상향한다.
 4. 두 edge에서 SSM Run Command로 `sudo /usr/local/bin/haproxy-apply`를 순차 실행한다. 각 edge의 SSM 적용 버전, 설정 검사와 reload 성공을 기록하고 다음 edge로 넘어간다. edge user_data나 EC2 교체는 필요 없다. AWS snapshot Lambda의 1분 갱신과 기본 API 4종, `basis_as_of`, 별도 `generated_at`, S3 gateway 접근을 확인한다. 한 edge에서 연결 오류·timeout·5xx가 발생해도 읽기가 이어지는지, 양쪽이 실패할 때 snapshot만 반환되고 상세·다른 query는 503인지 확인한다.
+   ```sh
+   for edge in jammy-edge-a jammy-edge-c; do
+     id=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=$edge" "Name=instance-state-name,Values=running" \
+       --query 'Reservations[0].Instances[0].InstanceId' --output text)
+     cmd=$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript \
+       --parameters 'commands=["sudo /usr/local/bin/haproxy-apply"]' --query Command.CommandId --output text)
+     aws ssm wait command-executed --command-id "$cmd" --instance-id "$id"
+     result=$?
+     aws ssm get-command-invocation --command-id "$cmd" --instance-id "$id" \
+       --query '[Status,StandardOutputContent,StandardErrorContent]'
+     [ "$result" -eq 0 ] || break
+   done
+   aws ssm get-parameter --name /jammy/edge/haproxy-cfg --query Parameter.Version
+   ```
 5. 인증·읽기 결과 확인 뒤 `operator_ui_public_enabled=true`를 적용한다. CloudFront 기본 HTTPS 주소와 NONE Function URL에서 앱 인증이 필요한지 확인한다. CloudFront의 `Authorization`, `Origin`, query 전달과 cache disabled를 확인한다. 운영자 UI 공개는 Basic Auth 승인 뒤 진행한다. custom DNS는 승인된 경우에만 §6과 같은 절차로 `operator_custom_domain=true`를 적용한다.
 6. 기본 CloudFront 주소를 쓰면 출력 `operator_ui_url`을 `operator_ui_viewer_origin`으로 설정한다. 운영 쓰기 승인 뒤 `operator_ui_writes_enabled=true`를 반영하고 양 edge에서 다시 순차 reload한다. `POST /v1/instructions`가 기존 router에 도달하고 정상 전달 200, 큐 보관 202, 근거가 유효하지 않은 요청 422가 UI에 구분되는지 확인한다. POST 응답 불명 또는 재시도는 원래 지시 ID를 유지한다. 시험 지시 실제 제출은 별도 승인으로 수행한다. CloudWatch에서 Lambda Errors/Duration, 읽기 fallback, snapshot age, 제출 결과 로그를 확인한다.
 7. 쓰기 롤백은 `operator_ui_writes_enabled=false`를 적용하고 양 edge에서 설정을 reload한다. edge 변경 롤백에는 이전 SSM 설정 복구와 순차 reload가 필요하다. 공개 경로를 거두려면 `operator_ui_public_enabled=false`를 적용한다. 기존 거점 UI를 검증한 후 필요 시 AWS UI/S3 snapshot을 끈다.
+8. `operator_ui_secrets_enabled`는 끄지 않는다. 끄면 secret이 30일 삭제 예약되고 그 기간에 다시 켜면 apply가 실패한다. 이미 껐다면 flag를 `true`로 되돌리고 apply 전에 복구와 import를 한다. `dashboard-hmac`도 같은 방식이다.
+
+   ```sh
+   aws secretsmanager restore-secret --secret-id jammy/dashboard-users
+   terraform -chdir=infra/aws import 'aws_secretsmanager_secret.operator_ui["dashboard-users"]' \
+     "$(aws secretsmanager describe-secret --secret-id jammy/dashboard-users --query ARN --output text)"
+   ```
