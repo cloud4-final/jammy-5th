@@ -30,3 +30,10 @@
 1. 수신자에게 `jammy-alerts` SNS 이메일 구독 확인을 받고, AWS Budget 메일도 실제로 받는지 확인한다. 비용 경보를 열 때 `aws_cost_guard_enabled=true`를 적용한다. 기본 한도는 월 USD 100, bucket 다운로드 50 GiB/일이다. `BytesDownloaded`는 청구 egress와 별개이고, 유료 S3 request metric을 사용하며 지표가 누락되면 이 알람은 정상으로 처리된다. 하루 단위 집계의 평가 지연을 감안한다.
 2. #218 담당자와 `portal-reports/settlement/` 및 원본의 복구 창을 확인한 뒤 `files_lifecycle_enabled=true`를 적용한다. `get-bucket-lifecycle-configuration`에서 기존 버전 포함 noncurrent 1일, 미완료 멀티파트 7일, delete marker 정리와 `jammy-meter/`의 128 KiB 이상 객체 30일 전환을 확인한다. 전환량은 실제 객체 크기 분포로 산정한다.
 3. 롤백은 해당 flag를 끄고 승인된 plan을 적용한다. 이미 만료된 버전은 복구할 수 없으며, 이미 전환된 객체의 클래스는 자동 복구되지 않는다.
+
+## 4. A 원본 사본 준비
+
+1. `terraform output`에서 `rolesanywhere_trust_anchor_arn`, `archiver_rolesanywhere_profile_arn`, `archiver_a_role_arn`을 거점 담당자에게 전달한다. IAM 리소스와 CA는 기존 것을 쓴다. `CN=archiver-a` 인증서를 §1 방식으로 발급하고 A에 `jammy-archiver-a-cert`를 준비한다.
+2. 활성화 전에 격리 JetStream에서 secondary 한도 4 KiB와 잘못된 AWS credential로 테스트한다. 포화 전 primary ACK, 포화 뒤 ACK 정지, credential 복구 후 drain과 ACK 재개를 확인한다. stream을 생성할 수 없어 기동이 막히는 경우도 시험한다.
+3. 운영 JetStream에서 stream별 replica·예약량을 확인한다. 3 replica의 256 MiB 예약과 backlog age/count 경보를 준비하고 승인된 창에서 A SOPS values를 적용한다. `jammy-hybrid-files-2026`의 `jammy-meter/jammy-a/`를 지정한다. `jammy_archiver_secondary_uploads{result="ok"}`, `jammy_archiver_secondary_backlog_messages`와 객체 SHA-256 metadata를 manifest와 대조한다.
+4. 롤백은 SOPS에서 secondary를 비활성화하고 primary ACK를 확인한다. 기존 secondary stream을 보존하고 마지막 성공 객체 및 manifest를 기준으로 누락 구간을 재복제한다.
