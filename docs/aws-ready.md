@@ -1,0 +1,26 @@
+# AWS 운영 인수 runbook
+
+홍석현이 인증서 갱신부터 AWS 기능 활성화까지 순서대로 실행한다. CA 보유자, 거점 운영자와 AWS 작업 일정을 먼저 맞춘다.
+
+## 1. replayer-b 인증서 갱신
+
+2026-12-29 만료 전에 별도 작업 창에서 수행한다. 같은 CA와 `CN=replayer-b`를 유지하면 `jammy-replayer-b` IAM role이나 Roles Anywhere trust anchor를 변경할 필요가 없다.
+
+1. CA 보유자는 보안 작업 디렉터리에서 새 개인키와 CSR을 만들고, 기존 JAMMY CA로 X.509 v3 클라이언트 인증서를 발급한다. 인증서에 `basicConstraints=critical,CA:FALSE`, `keyUsage=critical,digitalSignature`, `extendedKeyUsage=clientAuth`를 적용한다. 개인키와 CSR을 공유 저장소에 올리지 않는다.
+2. 새 인증서의 CN·만료·chain을 확인한다. 인증서와 개인키에서 추출한 공개키 해시가 같은지도 비교한다.
+
+   ```sh
+   openssl x509 -in tls.crt -noout -subject -enddate -text
+   openssl verify -purpose sslclient -CAfile infra/aws/files/jammy-ca.crt tls.crt
+   openssl x509 -in tls.crt -pubkey -noout | openssl dgst -sha256
+   openssl pkey -in tls.key -pubout | openssl dgst -sha256
+   ```
+
+3. Kubernetes 담당자는 B context를 확인하고 `jammy` namespace의 기존 `jammy-replayer-b-cert` Secret에서 `tls.crt`와 `tls.key`를 함께 갱신한다. 원본이 GitOps 관리 대상이면 승인된 원본에도 반영한다. 다음 정상 Job에서 AWS lease 읽기 성공을 확인한다. 기존 인증서가 유효하면 실패 시 보관된 기존 쌍으로 되돌린다.
+4. 같은 CA의 다른 인증서도 만료일을 점검한다. 이후 발급 대상은 `CN=archiver-a`, `CN=portal-publisher-a`, `CN=portal-publisher-b`이며 각각 별도 개인키와 Secret을 쓴다.
+
+## 2. AWS 작업 준비
+
+- AWS 담당자는 `infra/aws`의 기존 S3 backend 접근과 서비스별 조회·생성 권한, 작업에 필요한 `iam:PassRole` 및 edge의 SSM Run Command 권한을 확인한다. SCP 제한과 서울 리전의 Lambda layer 접근을 함께 확인한다.
+- `terraform -chdir=infra/aws init` 후 승인된 운영 비밀 없는 입력을 적용 대상과 공유 state의 CI plan에 같이 공급한다. 인증 파일과 실제 비밀값은 Terraform 입력이나 state에 저장하지 않는다.
+- PR의 plan과 실제 작업 창의 plan에서 교체·삭제를 확인한다. 기능이 이미 활성화된 state라면 기본값으로 되돌아간 plan을 승인하지 않는다. `terraform apply`와 거점 반영은 각각 권한이 있는 운영자가 수행한다.
