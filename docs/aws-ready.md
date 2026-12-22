@@ -88,9 +88,40 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
 ## 6. 사업자 포털 foundation, 게시, UI
 
 1. 운영 tenant ID를 `portal_tenant_ids`에 기록하고 `portal_foundation_enabled=true`를 적용한다. `portal/<tenant>/1m/`만 7일 뒤 만료되고 `latest.json`은 유지된다. `portal_publisher_role_arns`, `portal_publisher_profile_arn`과 trust anchor ARN을 거점 담당자에게 전달한다.
+   ```hcl
+   portal_tenant_ids         = ["<tenant_id>"]
+   portal_foundation_enabled = true
+   ```
 2. CA 보유자는 §1과 같은 방식으로 A/B 게시자 인증서를 발급한다. 클러스터 담당자는 실제 A/B Secret과 SOPS values에 ARN, 시스템 CA를 쓰는 Roles Anywhere profile 및 새 image digest를 반영한다. A Garage와 AWS의 게시 성공·실패를 각각 확인하고, B AWS 단독 모드는 평시 replicas 0을 유지한다. lease holder 교대와 CAS 재시도, epoch 및 `as_of` 후퇴 방지, AWS 두 가지 key의 결과를 확인한다.
 3. AWS 담당자는 `jammy/portal-users`에 운영 계정과 tenant 매핑 JSON을 입력한다. 설비 매핑을 쓸 때만 `portal_plants_enabled=true`로 비밀 이름을 만든 후 `jammy/portal-plants`에 앱의 기존 JSON 형식을 넣는다. 값은 워크스테이션에서 `aws secretsmanager put-secret-value --secret-id jammy/portal-users --secret-string file://portal-users.json`처럼 파일을 전달한다. 노출 없이 버전 stage만 확인한다. 앱으로 로그인·tenant 분리를 검증하고, rotation 실패 시 Secrets Manager의 직전 버전으로 `AWSCURRENT`를 되돌린다.
+   `portal-users.json` 형식이다. username에는 `:`를 쓸 수 없고 `tenant`는 `portal_tenant_ids`의 값이다.
+
+   ```json
+   {"<user>":{"password":"<pw>","tenant":"<tenant_id>"}}
+   ```
+
+   `portal-plants.json` 형식이다. 좌표는 위도 33.0~38.7, 경도 125.6~129.8 안이어야 한다.
+
+   ```json
+   {"<asset_id>":{"name":"<name>","lat":<lat>,"lon":<lon>}}
+   ```
+
+   ```sh
+   aws secretsmanager put-secret-value --secret-id jammy/portal-users --secret-string file://portal-users.json
+   aws secretsmanager put-secret-value --secret-id jammy/portal-plants --secret-string file://portal-plants.json
+   ```
 4. app release의 commit SHA와 arm64 manifest가 있는 GHCR image digest를 기록한다. 패키지 접근이 필요하면 승인된 사용자로 Docker에 로그인한다. `infra/aws/scripts/fetch_lambda.sh portal-web sha256:<digest>`를 실행해 `/portal-web`을 추출하고 `infra/aws/build/portal-web/SHA256SUMS`를 확인한다. ZIP 루트에는 실행 가능한 `run.sh`와 `app`이 들어간다. adapter는 서울 arm64 layer v30을 사용한다.
+   선행 PR은 게시와 portal reader의 [jammy-application #138](https://github.com/cloud4-final/jammy-application/pull/138), chart와 site values의 [jammy-k8s #143](https://github.com/cloud4-final/jammy-k8s/pull/143)이다. §5의 B 게시자도 같은 두 PR이 필요하다.
+
+   `infra/aws/build/`는 gitignore 대상이다. `portal_web_enabled` 또는 `operator_ui_enabled`를 켠 뒤에는 새 clone이나 다른 PC의 모든 `plan`/`apply` 전에 기록한 digest로 `fetch_lambda.sh`를 다시 실행한다.
 5. foundation, 비밀 입력 및 AWS 게시가 확인되면 `portal_web_enabled=true`를 적용한다. CloudFront 기본 주소, 직접 접근 가능한 NONE Function URL의 앱 인증, `/healthz`, tenant 격리, history와 report 최신 파일을 검증한다. 실제 IAM에서 없는 객체의 403/404도 확인한다. custom DNS는 별도 작업에서 Route53 NS 세트와 위임, us-east-1 ACM CNAME과 발급을 확인한 다음 `portal_custom_domain=true`로 연다.
 6. 공유 state의 CI에 비밀 없는 JSON repository variable `AWS_READY_PLAN_TFVARS`와 대상별 SHA/digest를 담은 `AWS_READY_LAMBDA_IMAGES`(예제 `{"portal-web":{"commit":"<sha>","digest":"sha256:<digest>"}}`)를 같은 값으로 설정한다. CI 토큰에 GHCR package Read access를 부여한다. clean CI의 기본 off plan 및 운영 입력의 active plan을 각각 확인한다. 제거·교체 대상이 있는 plan은 작업자가 검토한다.
 7. UI 롤백은 기존 거점 포털로 되돌리고 승인된 작업 창에서 custom DNS 또는 `portal_web_enabled`를 끈다. publisher 롤백은 SOPS에서 AWS 게시를 끄며 기존 A Garage 게시를 확인한다. 저장된 객체의 보존이 필요하면 foundation을 유지한다.
+8. flag를 끄는 rollback은 리소스를 삭제하므로 apply가 끝나기 전까지 `terraform-plan` CI가 삭제 감지로 실패한다. 의도한 동작이며 plan의 삭제 대상을 확인한 뒤 apply한다.
+9. `portal_foundation_enabled`와 `portal_plants_enabled`는 secret 이름을 관리한다. 끄면 secret이 30일 삭제 예약되고 그 기간에 다시 켜면 apply가 실패하므로 끄지 않는다. 이미 껐다면 flag를 `true`로 되돌리고 apply 전에 복구와 import를 한다. `portal-plants`도 같은 방식이다.
+
+   ```sh
+   aws secretsmanager restore-secret --secret-id jammy/portal-users
+   terraform -chdir=infra/aws import 'aws_secretsmanager_secret.portal_web["portal-users"]' \
+     "$(aws secretsmanager describe-secret --secret-id jammy/portal-users --query ARN --output text)"
+   ```
