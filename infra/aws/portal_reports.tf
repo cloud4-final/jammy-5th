@@ -20,13 +20,33 @@ variable "b1_ops_prefix" {
   }
 }
 
+variable "b1_b_archive_hours" {
+  description = "B1 Airflow가 AWS에서 읽을 B 태양광 원본의 UTC 시간 목록 (YYYY-MM-DDTHH)."
+  type        = set(string)
+  default     = ["2026-12-19T03"] # B 사본 첫 시험, 동결 예외 (#207)
+  nullable    = false
+
+  validation {
+    condition = alltrue([
+      for hour in var.b1_b_archive_hours :
+      can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3])$", hour)) &&
+      !try(startswith(hour, "0000-"), true) &&
+      can(timeadd("${hour}:00:00Z", "0s"))
+    ])
+    error_message = "b1_b_archive_hours에는 실제 UTC 날짜와 00~23시를 YYYY-MM-DDTHH 형식으로 지정해야 한다."
+  }
+}
+
 locals {
   portal_prefix = "portal-reports/settlement/"
-  b1_read_prefixes = compact([
-    "jammy-meter/jammy-a/recovery-test/mwgl-25/",
-    var.b1_ops_prefix,
-    "jammy-meter/jammy-b/raw/profile=solar/dt=2026-12-19/hour=03/", # B 사본 첫 시험, 동결 예외 (#207)
-  ])
+  b1_b_archive_prefixes = [
+    for hour in sort(tolist(var.b1_b_archive_hours)) :
+    "jammy-meter/jammy-b/raw/profile=solar/dt=${substr(hour, 0, 10)}/hour=${substr(hour, 11, 2)}/"
+  ]
+  b1_read_prefixes = concat(
+    compact(["jammy-meter/jammy-a/recovery-test/mwgl-25/", var.b1_ops_prefix]),
+    local.b1_b_archive_prefixes,
+  )
 
   # 키 = 인증서 CN, 값 = 역할 이름
   data_roles = {
