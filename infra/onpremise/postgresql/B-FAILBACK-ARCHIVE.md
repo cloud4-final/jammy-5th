@@ -51,3 +51,14 @@ A 승격 전에는 현재 실행의 B 종료 체크포인트와 A 복제 상태�
 체크포인트는 WAL 재생의 하한으로 사용한다. 검사기 통과 뒤 양쪽 앱, B DB 정지, lease를 다시 확인한다.
 
 B 원본 봉인 근거가 없는 경우에는 봉인 미완료를 기록한다. A 승격 가능 여부는 DB·WAL·lease 점검에서 별도로 판정한다.
+
+### A 복귀 후 B 봉인만 재시도
+
+`switchover`가 B 입구를 닫고 processor 대기·미ACK 0을 확인하면, 당시 B lease epoch·수신 종료 시각·raw-b 범위를 같은 `LOG_DIR`의 `seal-retry-<복귀 ID>.json`에 남긴다. 봉인 검증기가 실패해도 그 기록은 보존한다. 복귀 ID는 `switchover` 로그 파일 이름에서 `.txt`를 뺀 값이다.
+
+```sh
+scripts/a-failback.sh seal-retry <복귀 ID> --dry-run
+scripts/a-failback.sh seal-retry <복귀 ID>
+```
+
+재시도는 A lease가 해당 B epoch의 바로 다음 epoch이고 유효하며, B 수신기·보관기의 목표 개수와 Pod가 모두 0, 두 소비자 대기·미ACK가 0이고, raw-b 보존 범위가 수신 종료 직후와 일치할 때 실행한다. 기존 `SEAL_PROOF_PROVIDER`로 raw-b와 AWS를 다시 대조하고 게시 직전 상태도 다시 확인한다. `B 봉인 재시도` 승인 뒤 기존 조건부 게시 Job을 실행한다. A·B 앱 개수, DB, Flux, lease를 바꾸지 않는다. B 입구가 이미 열렸거나 원본 범위가 바뀌면 해당 회차의 재정산은 보류한다.
