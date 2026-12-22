@@ -9,6 +9,7 @@ on:
 permissions:
   id-token: write   # OIDC 출입증 발급
   contents: read
+  packages: read
 
 concurrency:
   group: tf-plan-${{ github.event.pull_request.number }}
@@ -34,6 +35,28 @@ jobs:
           terraform_version: "1.17.0"
           terraform_wrapper: false
 
+      - name: Prepare AWS-ready inputs and ZIP sources
+        env:
+          PLAN_INPUTS: ${{ vars.AWS_READY_PLAN_TFVARS }}
+          IMAGE_MANIFEST: ${{ vars.AWS_READY_LAMBDA_IMAGES }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "${PLAN_INPUTS:-'{}'}" > aws-ready.auto.tfvars.json
+          jq -e 'type == "object"' aws-ready.auto.tfvars.json >/dev/null
+          if jq -e '.portal_web_enabled == true or .operator_ui_enabled == true' aws-ready.auto.tfvars.json >/dev/null; then
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            for app in portal-web operator-dashboard; do
+              case "$app" in
+                portal-web) flag=portal_web_enabled ;;
+                operator-dashboard) flag=operator_ui_enabled ;;
+              esac
+              if jq -e --arg flag "$flag" '.[$flag] == true' aws-ready.auto.tfvars.json >/dev/null; then
+                digest=$(jq -er --arg app "$app" '.[$app].digest' <<< "$IMAGE_MANIFEST")
+                scripts/fetch_lambda.sh "$app" "$digest"
+              fi
+            done
+          fi
+
       - run: terraform init -input=false
 
       - name: plan
@@ -44,6 +67,14 @@ jobs:
           TF_VAR_slack_channel_id: ${{ secrets.SLACK_CHANNEL_ID }}
         run: |
           terraform plan -input=false -no-color -out=tfplan
+          terraform show -json tfplan | jq -e '
+            [ .resource_changes[]?
+              | select(.change.actions | index("delete"))
+              | select(.address | test("^(module\\.(portal_web_entry|operator_ui_entry)\\[|[a-z0-9_]+\\.(monthly|files_downloaded|files|portal|portal_history|portal_web|portal_publisher|operator_ui|dashboard|snapshot|public_status|restore_test|restore_scheduler|restore_watchdog)(\\[|$))"))
+            ] | length == 0' >/dev/null || {
+              echo 'AWS-ready resource removal or replacement requires explicit review. Verify AWS_READY_PLAN_TFVARS and its artifact manifest.' >&2
+              exit 1
+            }
           {
             echo '### terraform plan'
             echo '```'
