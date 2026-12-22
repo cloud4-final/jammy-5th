@@ -1,0 +1,134 @@
+---
+# 수신기 VM(app-a1·app-a2)의 VIP1·VIP2를 keepalived로 자동 이동시킨다.
+# 1) inet jammy_vip: VIP가 아닌 주소로 wg-in 응답이 나가지 않게 막는다 (송신기가 VM 주소로 따라붙는 것 방지)
+# 2) keepalived: 유니캐스트 VRRP. 검사가 양쪽 모두 실패하면 주 VM이 VIP를 유지한다 (150-60 > 100-60)
+# 먼저 끝나 있어야 하는 것: add-lan-nic.yml(VRRP 허용), apply-wgin-fw.yml, 두 VM의 wg-in1·wg-in2(키 때문에 배포하지 않음)
+# 설정이 바뀌면 keepalived를 reload만 한다 (VIP 유지). 한 대씩 적용한다.
+# 실행 예 (vm-lan-nic 폴더에서):
+#   ansible-playbook -i 'app-a1,' apply-vip.yml -e @vms/jammy-a1/app-a1.yml -K --check --diff
+#   ansible-playbook -i 'app-a1,' apply-vip.yml -e @vms/jammy-a1/app-a1.yml -K -e confirm_vip=true
+
+- name: 수신기 VM VIP 자동 이동
+  hosts: "{{ vm_host }}"
+  become: true
+  gather_facts: false
+  vars:
+    confirm_vip: false
+  tasks:
+    - name: 실행 잠금 확인 (--check 는 잠금 없이 미리보기 가능)
+      ansible.builtin.assert:
+        that: [confirm_vip | bool or ansible_check_mode]
+        fail_msg: "-e confirm_vip=true 로 실행하세요."
+
+    - name: VM 이름 확인
+      ansible.builtin.command: hostname
+      register: vm_hostname
+      changed_when: false
+      check_mode: false
+
+    - name: 지정한 VM인지 확인
+      ansible.builtin.assert:
+        that: [vm_hostname.stdout == vm_name]
+        fail_msg: "대상 VM이 {{ vm_name }} 이 아닙니다."
+
+    - name: VIP 출발지 규칙
+      ansible.builtin.template:
+        src: templates/vip-fw.nft.j2
+        dest: /etc/jammy/vip-fw.nft
+        owner: root
+        group: root
+        mode: "0644"
+        validate: nft -c -f %s
+      register: vip_fw_file
+
+    - name: VIP 출발지 규칙 서비스
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/jammy-vip-fw.service
+        content: |
+          [Unit]
+          Description=jammy VIP source guard (inet jammy_vip)
+          After=network.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/sbin/nft -f /etc/jammy/vip-fw.nft
+          ExecStop=/usr/sbin/nft delete table inet jammy_vip
+
+          [Install]
+          WantedBy=multi-user.target
+        owner: root
+        group: root
+        mode: "0644"
+      register: vip_fw_unit
+
+    - name: VIP 출발지 규칙 켜기 (파일이 바뀐 때만 다시 시작)
+      ansible.builtin.systemd:
+        name: jammy-vip-fw
+        enabled: true
+        state: "{{ 'restarted' if (vip_fw_file.changed or vip_fw_unit.changed) else 'started' }}"
+        daemon_reload: "{{ vip_fw_unit.changed }}"
+
+    - name: keepalived 설치
+      ansible.builtin.apt:
+        name: keepalived
+        state: present
+        install_recommends: false
+      environment:
+        NEEDRESTART_MODE: l
+
+    - name: keepalived 설정 폴더
+      ansible.builtin.file:
+        path: /etc/keepalived/conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: 입구 검사 스크립트
+      ansible.builtin.template:
+        src: templates/chk-wgin.sh.j2
+        dest: /etc/keepalived/chk-wgin.sh
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: keepalived 실행 옵션 (VRRP만)
+      ansible.builtin.copy:
+        dest: /etc/default/keepalived
+        content: "DAEMON_ARGS=\"-P\"\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: keepalived 공통 설정
+      ansible.builtin.template:
+        src: templates/keepalived.conf.j2
+        dest: /etc/keepalived/keepalived.conf
+        owner: root
+        group: root
+        mode: "0644"
+      register: ka_conf
+
+    - name: VIP별 설정
+      ansible.builtin.template:
+        src: templates/vip.conf.j2
+        dest: "/etc/keepalived/conf.d/{{ item.name | lower }}.conf"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: "{{ vips }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: ka_vips
+
+    - name: keepalived 설정 검사
+      ansible.builtin.command: keepalived -t
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: keepalived 켜기 (바뀐 때만 reload)
+      ansible.builtin.systemd:
+        name: keepalived
+        enabled: true
+        state: "{{ 'reloaded' if (ka_conf.changed or ka_vips.changed) else 'started' }}"

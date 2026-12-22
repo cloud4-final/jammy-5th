@@ -1,0 +1,9 @@
+table inet jammy_vip
+delete table inet jammy_vip
+table inet jammy_vip {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    oifname { "eth-v10", "eth-v20" } udp sport 51820 ip saddr != 192.168.10.10 counter drop
+    oifname { "eth-v10", "eth-v20" } udp sport 51821 ip saddr != 192.168.20.10 counter drop
+  }
+}

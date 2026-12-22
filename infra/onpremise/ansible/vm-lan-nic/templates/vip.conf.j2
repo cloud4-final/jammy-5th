@@ -1,0 +1,21 @@
+vrrp_instance {{ item.name }} {
+  state BACKUP
+  interface {{ item.nic }}
+  virtual_router_id {{ item.vrid }}
+  priority {{ item.priority }}
+  advert_int 1
+{% if item.preempt_delay is defined %}
+  preempt_delay {{ item.preempt_delay }}
+{% endif %}
+  unicast_src_ip {{ item.self }}
+  unicast_peer {
+    {{ item.peer }}
+  }
+  garp_master_refresh 60
+  virtual_ipaddress {
+    {{ item.address }} dev {{ item.nic }}
+  }
+  track_script {
+    chk_wgin{{ item.check }}
+  }
+}

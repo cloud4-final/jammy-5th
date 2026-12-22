@@ -1,20 +1,23 @@
 table inet jammy_wgin
 delete table inet jammy_wgin
 table inet jammy_wgin {
-	counter port_ok {}
-	counter icmp_ok {}
-	counter other {}
-	chain pre {
-		type filter hook prerouting priority mangle; policy accept;
-		iifname "{{ wgin_if }}" ct state new ct mark set {{ wgin_mark }}
-		ct direction reply ct mark {{ wgin_mark }} meta mark set meta mark or {{ wgin_mark }}
-		iifname "{{ wgin_if }}" ct state new tcp dport {{ wgin_port }} counter name "port_ok" return
-		iifname "{{ wgin_if }}" ct state new meta l4proto icmp counter name "icmp_ok" return
-		iifname "{{ wgin_if }}" ct state new counter name "other"
-	}
-	chain mss {
-		type filter hook forward priority mangle; policy accept;
-		iifname "{{ wgin_if }}" tcp flags & (syn | rst) == syn tcp option maxseg size set 1240
-		oifname "{{ wgin_if }}" tcp flags & (syn | rst) == syn tcp option maxseg size set 1240
-	}
+  counter port_ok {}
+  counter icmp_ok {}
+  counter other {}
+  chain pre {
+    type filter hook prerouting priority mangle; policy accept;
+    iifname "wg-in1" ct state new ct mark set 0x71
+    iifname "wg-in2" ct state new ct mark set 0x72
+    ct direction reply ct mark 0x71 meta mark set meta mark or 0x71
+    ct direction reply ct mark 0x72 meta mark set meta mark or 0x72
+    iifname "wg-in1" ct state new tcp dport 31801 counter name "port_ok" return
+    iifname "wg-in2" ct state new tcp dport 31802 counter name "port_ok" return
+    iifname { "wg-in1", "wg-in2" } ct state new meta l4proto icmp counter name "icmp_ok" return
+    iifname { "wg-in1", "wg-in2" } ct state new counter name "other"
+  }
+  chain mss {
+    type filter hook forward priority mangle; policy accept;
+    iifname { "wg-in1", "wg-in2" } tcp flags & (syn | rst) == syn tcp option maxseg size set 1240
+    oifname { "wg-in1", "wg-in2" } tcp flags & (syn | rst) == syn tcp option maxseg size set 1240
+  }
 }

@@ -9,7 +9,7 @@
 | 파일 | 서버 위치 | 있는 본체 | 하는 일 |
 |---|---|---|---|
 | `wireguard/*.conf` | `/etc/wireguard/` | 본체별 | wg2, wg-aws, wg-d1, wg-in-b2 |
-| `app-a1/wireguard/wg-in1.conf`, `app-a2/wireguard/wg-in2.conf` | `/etc/wireguard/` (VM 안) | app-a1, app-a2 | 다정 jammy-load → 계량 입구 (표는 `../ansible/vm-lan-nic/apply-wgin-fw.yml`) |
+| `app-a1/wireguard/wg-in{1,2}.conf`, `app-a2/wireguard/wg-in{1,2}.conf` | `/etc/wireguard/` (VM 안) | app-a1, app-a2 | 다정 jammy-load → 계량 입구 (표는 `../ansible/vm-lan-nic/apply-wgin-fw.yml`) |
 
 - 스크립트와 서비스(공유기 전환, wg2 전환, 공유기 확인, B1 백업 중계)는 `../ansible/host-scripts/`가 관리합니다.
 - 방화벽(`jammy_host_nat`, `jammy_host_mss`)은 `../ansible/host-fw/`가 관리합니다.
