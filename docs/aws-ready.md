@@ -4,11 +4,33 @@
 
 ## 0. PR merge 순서
 
-jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나씩 merge한다.
+jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFront, 공개 상태) 순서로 하나씩 merge한다. #223, #224, #225, #226은 대체됐으므로 merge하지 않는다.
 
 - merge 전에 해당 PR의 base가 `main`인지 확인한다. 앞 PR을 merge하면 head branch가 삭제되고 다음 PR의 base가 `main`으로 바뀐다. base가 `main`이 아니면 merge하지 않는다.
 - **Create a merge commit**을 사용한다. squash merge는 다음 PR에 중복 commit과 충돌을 만든다.
 - merge는 apply를 실행하지 않는다.
+
+### 적용 순서
+
+1. 인증서와 작업 입력 준비(§1, §2).
+2. 비용 경보, files 보존, 원본 사본, B 게시자(§3~§5).
+3. `portal_foundation_enabled` 적용, secret 값 입력, A 거점 게시 확인.
+4. app image digest를 기록하고 `portal_web_enabled` 적용. origin 인증서, `portal.jammy.cloud`, SSE를 확인한다.
+5. 부하 시험 뒤 `public_status_enabled` 적용.
+
+### 홍석현 수동 입력
+
+| 입력 | 위치 |
+|---|---|
+| `site_public_cidrs`, `alert_email`, `slack_team_id`, `slack_channel_id` | `infra/aws/terraform.tfvars` |
+| 기능 flag, `portal_tenant_ids`, `portal_web_image` | `infra/aws/terraform.tfvars` |
+| `jammy/portal-users`, 선택 `jammy/portal-plants` 값 | `aws secretsmanager put-secret-value` |
+
+### rollback
+
+- 포털: `portal_web_enabled=false`를 적용한다. 거점 화면과 지시 제어 경로는 영향이 없다.
+- image: `portal_web_image`를 이전 digest로 되돌려 적용하고 relay에서 `relay-apply`를 실행한다.
+- 원본 사본: 거점 SOPS에서 archiver secondary를 끈다.
 
 ## 1. replayer-b 인증서 갱신
 
@@ -61,27 +83,17 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
 
 ## 3. 비용 경보와 files 보존
 
-1. 수신자에게 `jammy-alerts` SNS 이메일 구독 확인을 받고, AWS Budget 메일도 실제로 받는지 확인한다. 비용 경보를 열 때 `aws_cost_guard_enabled=true`를 적용한다. 기본 한도는 월 USD 70, bucket 다운로드 50 GiB/일이다. `BytesDownloaded`는 청구 egress와 별개이고, 유료 S3 request metric을 사용하며 지표가 누락되면 이 알람은 정상으로 처리된다. 하루 단위 집계의 평가 지연을 감안한다.
-2. #218 담당자와 `portal-reports/settlement/` 및 원본의 복구 창을 확인한 뒤 `files_lifecycle_enabled=true`를 적용한다. `get-bucket-lifecycle-configuration`에서 기존 버전 포함 noncurrent 1일, 미완료 멀티파트 7일, delete marker 정리와 `jammy-meter/`의 128 KiB 이상 객체 30일 전환을 확인한다. 전환량은 실제 객체 크기 분포로 산정한다.
+1. 수신자에게 `jammy-alerts` SNS 이메일 구독 확인을 받고, AWS Budget 메일도 실제로 받는지 확인한다. 비용 경보를 열 때 `aws_cost_guard_enabled=true`를 적용한다. 기본 한도는 월 USD 138, bucket 다운로드 50 GiB/일이다. `BytesDownloaded`는 청구 egress와 별개이고, 유료 S3 request metric을 사용하며 지표가 누락되면 이 알람은 정상으로 처리된다. 하루 단위 집계의 평가 지연을 감안한다.
+2. #218 담당자와 `portal-reports/settlement/` 및 원본의 복구 창을 확인한 뒤 `files_lifecycle_enabled=true`를 적용한다. `get-bucket-lifecycle-configuration`에서 기존 버전 포함 noncurrent 1일, 미완료 멀티파트 7일, delete marker 정리, `jammy-meter/`의 128 KiB 이상 객체 30일 전환, `jammy-meter/jammy-a/raw/`의 180일 만료를 확인한다. `raw-late/`, `sealed/`, `jammy-meter/jammy-b/`의 B1 시험 객체는 만료 대상이 아니다. A 원본 사본은 S3 Deep Archive에 저장하므로 B1이 직접 읽을 수 없고 복원 요청이 필요하다. 전환량은 실제 객체 크기 분포로 산정한다.
 3. 롤백은 해당 flag를 끄고 승인된 plan을 적용한다. 이미 만료된 버전은 복구할 수 없으며, 이미 전환된 객체의 클래스는 자동 복구되지 않는다.
 
-`monthly_budget_usd`는 portal만이 아니라 AWS 계정 전체 비용의 월 한도다. 현재 기반 비용에 아래 표의 예상 증가분과 여유를 더해 `terraform.tfvars`에 설정하고, 접속 규모가 바뀌면 다시 맞춘다. 표는 화면을 계속 열어 둔 동시 접속자 기준의 월 비용 **추정**이며 단가 미검증, 부하 미측정이다. 24×7은 상시, 8h는 하루 8시간 × 22일이다.
-
-| 동시 접속 | 사업자 portal 24×7 | 사업자 portal 8h | 운영 dashboard 24×7 | 운영 dashboard 8h |
-|---|---|---|---|---|
-| 10 | - | - | 약 $2 | 약 $0 |
-| 100 | - | - | 약 $210 | 약 $30 |
-| 500 | 약 $220 | 약 $40 | 약 $1,600 | 약 $290 |
-| 1,000 | 약 $470 | 약 $100 | 약 $3,400 | 약 $720 |
-| 5,000 | 약 $2,700 | 약 $570 | 약 $17,400 | 약 $4,200 |
-
-`-`는 산정하지 않은 칸이다. 접속자와 무관한 고정비는 Secrets Manager interface endpoint 약 $19, secret 4개 약 $1.6, private zone 약 $0.5, snapshot·status Lambda 약 $1이다.
+`monthly_budget_usd`는 portal만이 아니라 AWS 계정 전체 비용의 월 한도다. 기본 138(약 20만원)은 기존 약 47, 원본 사본 약 68(평균 2 MB/s, 범위 1~4), 사업자 포털 약 20의 합이며 모두 **추정**이다. 실제 Cost Explorer 값을 확인해 조정한다.
 
 ## 4. A 원본 사본 준비
 
 1. `terraform output`에서 `rolesanywhere_trust_anchor_arn`, `archiver_rolesanywhere_profile_arn`, `archiver_a_role_arn`을 거점 담당자에게 전달한다. IAM 리소스와 CA는 기존 것을 쓴다. `CN=archiver-a` 인증서를 §1 방식으로 발급하고 A에 `jammy-archiver-a-cert`를 준비한다.
 2. 활성화 전에 격리 JetStream에서 secondary 한도 4 KiB와 잘못된 AWS credential로 테스트한다. 포화 전 primary ACK, 포화 뒤 ACK 정지, credential 복구 후 drain과 ACK 재개를 확인한다. stream을 생성할 수 없어 기동이 막히는 경우도 시험한다.
-3. 운영 JetStream에서 stream별 replica·예약량을 확인한다. 3 replica의 256 MiB 예약과 backlog age/count 경보를 준비하고 승인된 창에서 A SOPS values를 적용한다. `jammy-hybrid-files-2026`의 `jammy-meter/jammy-a/`를 지정한다. `jammy_archiver_secondary_uploads{result="ok"}`, `jammy_archiver_secondary_backlog_messages`와 객체 SHA-256 metadata를 manifest와 대조한다.
+3. 운영 JetStream에서 stream별 replica·예약량을 확인한다. 3 replica의 256 MiB 예약과 backlog age/count 경보를 준비하고 승인된 창에서 A SOPS values를 적용한다. `jammy-hybrid-files-2026`의 `jammy-meter/jammy-a/`와 `storageClass: DEEP_ARCHIVE`를 지정한다. `jammy_archiver_secondary_uploads{result="ok"}`, `jammy_archiver_secondary_backlog_messages`와 객체 SHA-256 metadata를 manifest와 대조한다.
 4. 롤백은 SOPS에서 secondary를 비활성화하고 primary ACK를 확인한다. 기존 secondary stream을 보존하고 마지막 성공 객체 및 manifest를 기준으로 누락 구간을 재복제한다.
 
 ## 5. B 게시자와 repo3 복구 시험
