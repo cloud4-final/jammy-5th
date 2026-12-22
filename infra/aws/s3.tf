@@ -111,4 +111,12 @@ resource "aws_s3_bucket_lifecycle_configuration" "files" {
       storage_class = "GLACIER_IR"
     }
   }
+
+  rule {
+    id     = "meter-raw-secondary-retention"
+    status = "Enabled"
+    filter { prefix = "jammy-meter/jammy-a/raw/" }
+
+    expiration { days = 180 }
+  }
 }

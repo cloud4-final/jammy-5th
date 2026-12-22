@@ -5,7 +5,7 @@ variable "aws_cost_guard_enabled" {
 
 variable "monthly_budget_usd" {
   type    = number
-  default = 70
+  default = 138
 
   validation {
     condition     = var.monthly_budget_usd > 0
