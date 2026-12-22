@@ -60,7 +60,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
 
 ## 2. AWS 작업 준비
 
-- AWS 담당자는 `infra/aws`의 기존 S3 backend 접근과 서비스별 조회·생성 권한, 작업에 필요한 `iam:PassRole` 및 edge의 SSM Run Command 권한을 확인한다. SCP 제한과 서울 리전의 Lambda layer 접근을 함께 확인한다.
+- AWS 담당자는 `infra/aws`의 기존 S3 backend 접근과 서비스별 조회·생성 권한, 작업에 필요한 `iam:PassRole` 및 SSM Run Command 권한을 확인한다. SCP 제한을 함께 확인한다.
 - `terraform -chdir=infra/aws init` 후 승인된 운영 비밀 없는 입력을 적용 대상과 공유 state의 CI plan에 같이 공급한다. 인증 파일과 실제 비밀값은 Terraform 입력이나 state에 저장하지 않는다.
 - apply 입력은 `infra/aws/terraform.tfvars`에 저장한다. 이 파일은 gitignore 대상이며 commit하지 않는다. 아래 네 변수는 기본값이 없다. 값은 현재 state에 적용된 값(CI secret `SITE_PUBLIC_CIDRS`, `ALERT_EMAIL`, `SLACK_TEAM_ID`, `SLACK_CHANNEL_ID`)과 같아야 한다. 이후 절의 flag와 입력도 이 파일에 누적한다.
 
