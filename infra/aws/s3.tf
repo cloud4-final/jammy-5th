@@ -79,3 +79,36 @@ resource "aws_s3_bucket_lifecycle_configuration" "backup" {
     abort_incomplete_multipart_upload { days_after_initiation = 7 }
   }
 }
+
+variable "files_lifecycle_enabled" {
+  type    = bool
+  default = false
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "files" {
+  count                                  = var.files_lifecycle_enabled ? 1 : 0
+  bucket                                 = aws_s3_bucket.this["files"].id
+  depends_on                             = [aws_s3_bucket_versioning.this]
+  transition_default_minimum_object_size = "all_storage_classes_128K"
+
+  rule {
+    id     = "files-version-cleanup"
+    status = "Enabled"
+    filter {}
+
+    noncurrent_version_expiration { noncurrent_days = 1 }
+    expiration { expired_object_delete_marker = true }
+    abort_incomplete_multipart_upload { days_after_initiation = 7 }
+  }
+
+  rule {
+    id     = "meter-glacier-ir"
+    status = "Enabled"
+    filter { prefix = "jammy-meter/" }
+
+    transition {
+      days          = 30
+      storage_class = "GLACIER_IR"
+    }
+  }
+}
