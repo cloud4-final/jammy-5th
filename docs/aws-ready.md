@@ -94,9 +94,6 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
    ```
 2. CA 보유자는 §1과 같은 방식으로 A/B 게시자 인증서를 발급한다. 클러스터 담당자는 실제 A/B Secret과 SOPS values에 ARN, 시스템 CA를 쓰는 Roles Anywhere profile 및 새 image digest를 반영한다. A Garage와 AWS의 게시 성공·실패를 각각 확인하고, B AWS 단독 모드는 평시 replicas 0을 유지한다. lease holder 교대와 CAS 재시도, epoch 및 `as_of` 후퇴 방지, AWS 두 가지 key의 결과를 확인한다.
 3. AWS 담당자는 `jammy/portal-users`에 운영 계정과 tenant 매핑 JSON을 입력한다. 설비 매핑을 쓸 때만 `portal_plants_enabled=true`로 비밀 이름을 만든 후 `jammy/portal-plants`에 앱의 기존 JSON 형식을 넣는다. 값은 워크스테이션에서 `aws secretsmanager put-secret-value --secret-id jammy/portal-users --secret-string file://portal-users.json`처럼 파일을 전달한다. 노출 없이 버전 stage만 확인한다. 앱으로 로그인·tenant 분리를 검증하고, rotation 실패 시 Secrets Manager의 직전 버전으로 `AWSCURRENT`를 되돌린다.
-<<<<<<< HEAD
-4. app release의 commit SHA와 GHCR의 `linux/arm64` 하위 manifest digest를 기록한다. `docker buildx imagetools inspect --raw <image:release-tag>`의 `.manifests[]`에서 OS와 architecture를 확인한다. 로컬 추출과 CI manifest에 같은 하위 digest를 넣는다. 패키지 접근이 필요하면 승인된 사용자로 Docker에 로그인한다. `infra/aws/scripts/fetch_lambda.sh portal-web sha256:<digest>`를 실행해 `/portal-web`을 추출하고 `infra/aws/build/portal-web/SHA256SUMS`를 확인한다. ZIP 루트에는 실행 가능한 `run.sh`와 `app`이 들어간다. adapter는 서울 arm64 layer v30을 사용한다.
-=======
    `portal-users.json` 형식이다. username에는 `:`를 쓸 수 없고 `tenant`는 `portal_tenant_ids`의 값이다.
 
    ```json
@@ -113,11 +110,10 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
    aws secretsmanager put-secret-value --secret-id jammy/portal-users --secret-string file://portal-users.json
    aws secretsmanager put-secret-value --secret-id jammy/portal-plants --secret-string file://portal-plants.json
    ```
-4. app release의 commit SHA와 arm64 manifest가 있는 GHCR image digest를 기록한다. 패키지 접근이 필요하면 승인된 사용자로 Docker에 로그인한다. `infra/aws/scripts/fetch_lambda.sh portal-web sha256:<digest>`를 실행해 `/portal-web`을 추출하고 `infra/aws/build/portal-web/SHA256SUMS`를 확인한다. ZIP 루트에는 실행 가능한 `run.sh`와 `app`이 들어간다. adapter는 서울 arm64 layer v30을 사용한다.
+4. app release의 commit SHA와 GHCR의 `linux/arm64` 하위 manifest digest를 기록한다. `docker buildx imagetools inspect --raw <image:release-tag>`의 `.manifests[]`에서 OS와 architecture를 확인한다. 로컬 추출과 CI manifest에 같은 하위 digest를 넣는다. 패키지 접근이 필요하면 승인된 사용자로 Docker에 로그인한다. `infra/aws/scripts/fetch_lambda.sh portal-web sha256:<digest>`를 실행해 `/portal-web`을 추출하고 `infra/aws/build/portal-web/SHA256SUMS`를 확인한다. ZIP 루트에는 실행 가능한 `run.sh`와 `app`이 들어간다. adapter는 서울 arm64 layer v30을 사용한다.
    선행 PR은 게시와 portal reader의 [jammy-application #138](https://github.com/cloud4-final/jammy-application/pull/138), chart와 site values의 [jammy-k8s #143](https://github.com/cloud4-final/jammy-k8s/pull/143)이다. §5의 B 게시자도 같은 두 PR이 필요하다.
 
    `infra/aws/build/`는 gitignore 대상이다. `portal_web_enabled` 또는 `operator_ui_enabled`를 켠 뒤에는 새 clone이나 다른 PC의 모든 `plan`/`apply` 전에 기록한 digest로 `fetch_lambda.sh`를 다시 실행한다.
->>>>>>> feat/aws-public-status
 5. foundation, 비밀 입력 및 AWS 게시가 확인되면 `portal_web_enabled=true`를 적용한다. CloudFront 기본 주소, 직접 접근 가능한 NONE Function URL의 앱 인증, `/healthz`, tenant 격리, history와 report 최신 파일을 검증한다. 실제 IAM에서 없는 객체의 403/404도 확인한다. custom DNS는 별도 작업에서 Route53 NS 세트와 위임, us-east-1 ACM CNAME과 발급을 확인한 다음 `portal_custom_domain=true`로 연다.
 6. 공유 state의 CI에 비밀 없는 JSON repository variable `AWS_READY_PLAN_TFVARS`와 대상별 SHA/digest를 담은 `AWS_READY_LAMBDA_IMAGES`(예제 `{"portal-web":{"commit":"<sha>","digest":"sha256:<digest>"}}`)를 같은 값으로 설정한다. CI 토큰에 GHCR package Read access를 부여한다. clean CI의 기본 off plan 및 운영 입력의 active plan을 각각 확인한다. 제거·교체 대상이 있는 plan은 작업자가 검토한다.
 7. UI 롤백은 기존 거점 포털로 되돌리고 승인된 작업 창에서 custom DNS 또는 `portal_web_enabled`를 끈다. publisher 롤백은 SOPS에서 AWS 게시를 끄며 기존 A Garage 게시를 확인한다. 저장된 객체의 보존이 필요하면 foundation을 유지한다.
@@ -134,9 +130,6 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
 
 1. [jammy-application #137](https://github.com/cloud4-final/jammy-application/pull/137)(validator)과 [#141](https://github.com/cloud4-final/jammy-application/pull/141)(proxy)을 포함한 release를 준비한다. #141은 base가 `aws-ready/dashboard-base`이므로 #137과 [#138](https://github.com/cloud4-final/jammy-application/pull/138) merge 뒤 `main`으로 rebase하고 base를 바꿔 merge한다. B NodePort 예시는 [jammy-k8s #143](https://github.com/cloud4-final/jammy-k8s/pull/143)에 있다. 거점 담당자는 A/B Read API와 `X-Jammy-As-Of`를 활성화하고 B의 실제 HelmRelease SOPS values에서 NodePort 30081을 연다. 차트 예시만 바꾼 상태로는 B가 계속 ClusterIP다. 두 edge에서 세 A 노드와 B 노드의 WG 주소로 30081을 확인한다.
 2. `operator_ui_secrets_enabled=true`로 이름을 만든다. `jammy/dashboard-users`는 거점과 동일한 사용자-비밀번호 JSON map을 넣고, `jammy/dashboard-hmac`은 양 거점 instruction API가 dashboard에 사용하는 동일 키를 SecretString으로 넣는다. snapshot은 사용자 map의 첫 계정을 사용한다. 운영 인증 값은 Secrets Manager의 이전 버전으로 롤백할 수 있다.
-<<<<<<< HEAD
-3. §6의 방식으로 release commit와 `linux/arm64` manifest digest를 기록하고 `infra/aws/scripts/fetch_lambda.sh operator-dashboard sha256:<digest>`를 실행한다. 두 앱 digest와 운영 flags를 공유 state plan 입력에 함께 기록한다. `operator_ui_enabled=true`를 적용하되 공개와 쓰기 flag는 off로 둔다. S3 route table, Secrets Manager endpoint, edge private DNS 및 SG를 확인한다.
-=======
    `dashboard-users.json`은 `{"<user>":"<pw>"}` 형식이다. `dashboard-hmac`은 JSON이 아닌 평문 키다. Lambda는 SecretString을 그대로 키로 쓰므로 끝에 줄바꿈을 넣지 않는다.
 
    ```sh
@@ -144,9 +137,8 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
    aws secretsmanager put-secret-value --secret-id jammy/dashboard-users --secret-string file://dashboard-users.json
    aws secretsmanager put-secret-value --secret-id jammy/dashboard-hmac --secret-string file://dashboard-hmac.txt
    ```
-3. release commit와 GHCR digest를 기록하고 `infra/aws/scripts/fetch_lambda.sh operator-dashboard sha256:<digest>`를 실행한다. 두 앱 digest와 운영 flags를 공유 state plan 입력에 함께 기록한다. `operator_ui_enabled=true`를 적용하되 공개와 쓰기 flag는 off로 둔다. S3 route table, Secrets Manager endpoint, edge private DNS 및 SG를 확인한다.
+3. §6의 방식으로 release commit와 `linux/arm64` manifest digest를 기록하고 `infra/aws/scripts/fetch_lambda.sh operator-dashboard sha256:<digest>`를 실행한다. 두 앱 digest와 운영 flags를 공유 state plan 입력에 함께 기록한다. `operator_ui_enabled=true`를 적용하되 공개와 쓰기 flag는 off로 둔다. S3 route table, Secrets Manager endpoint, edge private DNS 및 SG를 확인한다.
    snapshot Lambda는 `reserved_concurrent_executions = 1`을 쓴다. apply 전 `aws lambda get-account-settings --query AccountLimit`로 동시 실행 한도를 확인한다. AWS는 비예약 동시 실행 100을 남겨야 예약을 허용하므로 §8까지 켜려면 `UnreservedConcurrentExecutions`가 102 이상이어야 한다. 부족하면 Service Quotas에서 상향한다.
->>>>>>> feat/aws-public-status
 4. 두 edge에서 SSM Run Command로 `sudo /usr/local/bin/haproxy-apply`를 순차 실행한다. 각 edge의 SSM 적용 버전, 설정 검사와 reload 성공을 기록하고 다음 edge로 넘어간다. edge user_data나 EC2 교체는 필요 없다. AWS snapshot Lambda의 1분 갱신과 기본 API 4종, `basis_as_of`, 별도 `generated_at`, S3 gateway 접근을 확인한다. 한 edge에서 연결 오류·timeout·5xx가 발생해도 읽기가 이어지는지, 양쪽이 실패할 때 snapshot만 반환되고 상세·다른 query는 503인지 확인한다.
    ```sh
    for edge in jammy-edge-a jammy-edge-c; do
