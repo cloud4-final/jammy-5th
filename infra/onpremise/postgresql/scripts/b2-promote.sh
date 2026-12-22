@@ -212,7 +212,7 @@ fi
 if publisher=$(kc get deploy jammy-platform-portal-publisher --ignore-not-found -o name); then
   if [ -z "$publisher" ]; then
     echo "B portal-publisher Deployment 없음, 건너뜀"
-  elif kc scale "$publisher" --replicas=1 && kc rollout status "$publisher" --timeout=60s; then
+  elif kc scale "$publisher" --replicas=1 && kc rollout status "$publisher" --timeout=180s; then
     echo "B portal-publisher 준비됨"
   else
     echo "경고: B portal-publisher 준비 실패. 승격 계속"

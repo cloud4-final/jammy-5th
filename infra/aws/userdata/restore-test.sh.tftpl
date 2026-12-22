@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive AWS_DEFAULT_REGION=ap-northeast-2 AWS_PAGER=""
+export PATH="$PATH:/snap/bin"
 stage=boot
 instance_id=unknown
 
@@ -16,9 +17,9 @@ finish() {
   printf '%s\n' "$summary"
   aws logs create-log-stream --log-group-name '${log_group}' --log-stream-name "$instance_id"
   aws logs put-log-events --log-group-name '${log_group}' --log-stream-name "$instance_id" \
-    --log-events "$(jq -nc --arg message "$summary" --argjson timestamp "$(date +%s)000" '[{timestamp:$timestamp,message:$message}]')"
+    --log-events "$(printf '[{"timestamp":%s000,"message":"%s"}]' "$(date +%s)" "$summary")"
   aws sns publish --topic-arn '${topic_arn}' \
-    --message "$(jq -nc --arg summary "$summary" '{version:"1.0",source:"custom",content:{description:$summary}}')"
+    --message "$(printf '{"version":"1.0","source":"custom","content":{"description":"%s"}}' "$summary")"
   shutdown -P now
 }
 
@@ -26,12 +27,12 @@ shutdown -P +60
 trap finish EXIT
 token=$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' http://169.254.169.254/latest/api/token)
 instance_id=$(curl -fsS -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
+stage=awscli
+snap wait system seed.loaded
+snap install aws-cli --classic
 stage=packages
 apt-get update -qq
-apt-get install -qy jq unzip ca-certificates curl
-curl -fsS https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscliv2.zip
-unzip -q /tmp/awscliv2.zip -d /tmp
-/tmp/aws/install
+apt-get install -qy ca-certificates curl
 install -d /usr/share/postgresql-common/pgdg
 curl -fsS https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
 . /etc/os-release
