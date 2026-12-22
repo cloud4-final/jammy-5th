@@ -92,13 +92,20 @@ resource "aws_s3_bucket_lifecycle_configuration" "files" {
   transition_default_minimum_object_size = "all_storage_classes_128K"
 
   rule {
-    id     = "files-version-cleanup"
+    id     = "files-multipart-cleanup"
     status = "Enabled"
     filter {}
 
+    abort_incomplete_multipart_upload { days_after_initiation = 7 }
+  }
+
+  rule {
+    id     = "meter-version-cleanup"
+    status = "Enabled"
+    filter { prefix = "jammy-meter/" }
+
     noncurrent_version_expiration { noncurrent_days = 1 }
     expiration { expired_object_delete_marker = true }
-    abort_incomplete_multipart_upload { days_after_initiation = 7 }
   }
 
   rule {
