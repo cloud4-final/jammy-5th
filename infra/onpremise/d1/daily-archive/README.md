@@ -1,0 +1,11 @@
+# D1 일일 Garage 마감
+
+기존 D1 Garage 읽기 설정과 TLS CA를 사용한다. 이 작업은 D1의 시간별 Parquet, 일일 manifest와 학습 준비 영수증을 작성한다. Python 3.12 이상의 환경에 boto3와 pyarrow가 필요하다.
+
+- 배포 위치는 D1의 사용자 작업 디렉터리 `~/jammy/d1-daily-archive`다. `run-d1-daily.sh`는 현행 cron이 부르는 `run-daily.sh` 이름으로 배치한다. `start-day`에는 UTC 형식의 첫 날짜가 들어간다.
+- 조기 봉인에만 포함된 행은 `reviewed/YYYY-MM-DD.json`의 시간별 봉인 파일 이름, SHA-256, 행 수, 추가 이벤트 ID 해시와 모두 일치할 때 통과한다. `assets`와 `cadence_seconds`는 검증 계약에 기록한다.
+- 아카이브는 시간별 원본을 보존한다. 학습은 `check_daily_input.py`의 `--version`, `--training-files`, 승인된 `--asset` 목록과 `--cadence-seconds`를 사용해 돌려받은 파일만 읽는다. 학습 시 제외한 시간은 같은 버전의 준비 영수증에서 확인한다.
+- 실행 전 이전 코드와 실행 파일을 백업한다. 원복 시 해당 파일을 되돌리고 데이터에서 기존 버전의 manifest 경로를 지정한다.
+- 단위 시험은 `python -m unittest -v test_daily_archive`로 실행한다. 저장된 Garage 회차를 검증할 때에는 `D1_SAVED_HOUR_FIXTURE`에 보관 위치를 지정한다.
+
+[MWGL-26](https://teamjammyjammy.atlassian.net/browse/MWGL-26)

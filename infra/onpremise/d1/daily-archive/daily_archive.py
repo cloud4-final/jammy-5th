@@ -1,0 +1,278 @@
+"""Publish a verified UTC day from the existing Garage reader to D1 local storage."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+import fcntl
+from hashlib import file_digest, sha256
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+import pyarrow as pa
+from pyarrow import parquet
+
+from freeze_garage_day import SCHEMA, decode_files
+from garage_helper import connect, listed_seals, read, sealed_entries
+
+
+MAX_DAILY_FILES = 14000
+WORKERS = 2
+
+
+class MissingSeal(ValueError):
+    """An archive hour does not have both ordinary lane seals yet."""
+
+
+class EarlySeal(ValueError):
+    """An A seal requires the separate owner-closure checks before use."""
+
+
+def digest(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def file_sha(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+@contextmanager
+def atomic_output(path):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        yield temporary
+        with temporary.open("rb") as file:
+            os.fsync(file.fileno())
+        temporary.replace(path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def write_json(path, content):
+    with atomic_output(path) as temporary:
+        temporary.write_text(json.dumps(content, sort_keys=True, indent=2) + "\n")
+
+
+def hour_source(client, start):
+    prefix = f"jammy-a/raw/profile=solar/dt={start:%Y-%m-%d}/hour={start:%H}/"
+    keys = listed_seals(client, prefix)
+    lanes = {match[1] for key in keys if (match := re.search(r"ingest-(a[12])-", Path(key).name))}
+    if lanes != {"a1", "a2"}:
+        raise MissingSeal(f"missing A lane seal for {start.isoformat()}")
+
+    early = set()
+
+    def load(key, limit):
+        body = read(client, key, limit)
+        seal = json.loads(body)
+        boundary = start + timedelta(hours=1)
+        if any(datetime.fromisoformat(seal[field]) < boundary for field in ("sealed_at", "watermark")):
+            early.add(key)
+        return body
+
+    seals, owners = sealed_entries(load, keys, prefix)
+    if {seals[key]["lane"] for key in seals.keys() - early} != {"a1", "a2"}:
+        raise EarlySeal(f"ordinary A lane seals are required for {start.isoformat()}")
+    return seals, owners, digest(seals), early
+
+
+def hour_rows(client, pool, start, seals, owners):
+    by_seal = {key: [] for key in seals}
+    for key, owner in sorted(owners.items()):
+        by_seal[owner].append(key)
+    unique, sources = {}, []
+    for owner, keys in by_seal.items():
+        partitions = [keys[part::WORKERS] for part in range(WORKERS)]
+        jobs = [pool.submit(decode_files, client, start, keys) for keys in partitions if keys]
+        physical = 0
+        for job in jobs:
+            rows, objects = job.result()
+            physical += len(rows)
+            sources.extend(objects)
+            for row in rows:
+                event = row["event_id"]
+                if not event or unique.setdefault(event, row) != row:
+                    raise ValueError(f"empty or conflicting event ID in {start.isoformat()}")
+        if physical != seals[owner]["rows"]:
+            raise ValueError(f"seal row count differs in {start.isoformat()}")
+    return unique, sorted(sources)
+
+
+def snapshot_path(folder, receipt):
+    return folder / f'{receipt["hour"]}-{receipt["input_id"]}.parquet'
+
+
+def verified_snapshot(folder, receipt):
+    path = snapshot_path(folder, receipt)
+    if file_sha(path) != receipt["snapshot_sha256"]:
+        raise ValueError(f"local Parquet checksum differs for hour {receipt['hour']}")
+    return path
+
+
+def approved_early_rows(normal, early_rows, contract, observed_seals):
+    if any(normal[key] != early_rows[key] for key in normal.keys() & early_rows.keys()):
+        raise ValueError("an early event conflicts with the normal seal")
+    added_ids = sorted(early_rows.keys() - normal.keys())
+    if not added_ids:
+        return {"rule": "identical_early_copy", "added_rows": 0}
+    checksum = sha256("".join(f"{key}\n" for key in added_ids).encode()).hexdigest()
+    if (not contract or contract["seals"] != observed_seals
+            or contract["added_rows"] != len(added_ids)
+            or contract["added_event_ids_sha256"] != checksum):
+        raise EarlySeal("additional early rows do not match a reviewed seal inventory and event set")
+    return {"rule": "reviewed_early_supplement", "added_rows": len(added_ids),
+            "added_event_ids_sha256": checksum}
+
+
+def commit_hour(client, pool, folder, start, source, contract=None):
+    hour = start.strftime("%H")
+    pointer = folder / f"hour-{hour}.json"
+    previous = json.loads(pointer.read_text()) if pointer.exists() else None
+    seals, owners, seal_id, early = source
+    if previous and previous["seal_id"] == seal_id:
+        verified_snapshot(folder, previous)
+        return previous, 0
+    early_proof = {}
+    if early:
+        def load_group(keys):
+            return hour_rows(client, pool, start, {key: seals[key] for key in keys},
+                             {key: owner for key, owner in owners.items() if owner in keys})
+
+        normal, normal_files = load_group(seals.keys() - early)
+        delayed, delayed_files = load_group(early)
+        inventory = {Path(key).name: {"sha256": seal["sha256"], "rows": seal["rows"], "early": key in early}
+                     for key, seal in seals.items()}
+        early_proof = {"early_seals": {key: seals[key] for key in sorted(early)},
+                       "early_rule": approved_early_rows(normal, delayed, contract, inventory)}
+        unique, objects = normal | delayed, sorted(normal_files + delayed_files)
+    else:
+        unique, objects = hour_rows(client, pool, start, seals, owners)
+    source_files = {key: (checksum, manifest) for key, checksum, manifest in objects}
+    previous_id, old_count = None, 0
+    if previous:
+        previous_id = previous["input_id"]
+        previous_path = verified_snapshot(folder, previous)
+        original = parquet.read_table(previous_path).to_pylist()
+        if any(unique.get(row["event_id"]) != row for row in original):
+            raise ValueError(f"new seal would change or remove an original event in hour {hour}")
+        if any(source_files.get(key) != (checksum, manifest) for key, checksum, manifest in previous["objects"]):
+            raise ValueError(f"new seal would replace an immutable object in hour {hour}")
+        old_count = len(original)
+
+    if hour_source(client, start)[2] != seal_id:
+        raise ValueError(f"source seal changed while reading hour {hour}")
+    input_id = digest({"utc_hour": start.isoformat(), "seals": seals, "objects": objects})
+    receipt = {
+        "hour": hour, "input_id": input_id, "previous_id": previous_id, "seal_id": seal_id,
+        "unique_events": len(unique), "objects": [list(item) for item in objects], **early_proof,
+    }
+    path = snapshot_path(folder, receipt)
+    rows = [unique[key] for key in sorted(unique)]
+    with atomic_output(path) as temporary:
+        parquet.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), temporary, compression="snappy")
+        receipt["snapshot_sha256"] = file_sha(temporary)
+        if path.exists() and file_sha(path) != receipt["snapshot_sha256"]:
+            raise ValueError(f"immutable snapshot changed for hour {hour}")
+    write_json(folder / f"{hour}-{input_id}.json", receipt)
+    write_json(pointer, receipt)
+    return receipt, len(unique) - old_count
+
+
+def run(client, root, day):
+    folder = root / day.isoformat()
+    folder.mkdir(exist_ok=True, mode=0o700)
+    midnight = datetime.combine(day, datetime.min.time(), timezone.utc)
+    reviewed = root.parent / "reviewed" / f"{day.isoformat()}.json"
+    contracts = {}
+    if reviewed.exists():
+        plan = json.loads(reviewed.read_text())
+        if plan["day_utc"] != str(day):
+            raise ValueError("reviewed early seal plan has a different UTC day")
+        contracts = plan["hours"]
+    sources, missing, held = [], [], []
+    for hour in range(24):
+        start = midnight + timedelta(hours=hour)
+        try:
+            source = hour_source(client, start)
+        except MissingSeal:
+            missing.append(hour)
+        except EarlySeal:
+            held.append(hour)
+        else:
+            sources.append((start, source))
+    if sum(len(source[1]) for _, source in sources) > MAX_DAILY_FILES:
+        raise ValueError("day exceeds the validated Garage file limit")
+
+    added, receipts = 0, []
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        for start, source in sources:
+            try:
+                receipt, count = commit_hour(client, pool, folder, start, source, contracts.get(start.strftime("%H")))
+            except EarlySeal:
+                held.append(start.hour)
+                continue
+            added += count
+            receipts.append(receipt)
+    result = {
+        "day_utc": str(day), "completed_hours": len(receipts), "missing_hours_utc": missing,
+        "early_seal_hours_utc": sorted(held), "new_events": added,
+    }
+    if missing or held:
+        return {**result, "status": "waiting_for_seals"}
+
+    public = [{key: receipt[key] for key in ("hour", "input_id", "unique_events", "snapshot_sha256")}
+              for receipt in receipts]
+    version = digest(public)
+    manifest = folder / "daily.json"
+    if manifest.exists() and json.loads(manifest.read_text())["version"] == version:
+        return {**result, "status": "already_published", "version": version}
+    seen = set()
+    for receipt in receipts:
+        events = parquet.read_table(snapshot_path(folder, receipt), columns=["event_id"])[0].to_pylist()
+        if seen.intersection(events):
+            raise ValueError("event ID exists in more than one UTC hour")
+        seen.update(events)
+    snapshot = {"schema_version": 1, "day_utc": str(day), "version": version, "unique_events": len(seen), "hours": public}
+    write_json(folder / f"daily-{version}.json", snapshot)
+    write_json(manifest, snapshot)
+    return {**result, "status": "published", "version": version, "unique_events": len(seen)}
+
+
+def scheduled_days(first_day, yesterday):
+    # A held older archive must not stop a new day from being published.
+    return [yesterday - timedelta(days=delta) for delta in range(3)
+            if yesterday - timedelta(days=delta) >= first_day]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("state", type=Path)
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--day", type=date.fromisoformat, help="Process an explicitly approved UTC date")
+    choice.add_argument("--start-day", type=date.fromisoformat, help="First UTC date for the recurring job")
+    args = parser.parse_args()
+    args.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
+    with (args.state / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        days = [args.day] if args.day else scheduled_days(args.start_day, yesterday)
+        if not days or days[0] > yesterday:
+            print(json.dumps({"status": "waiting_for_closed_utc_day", "day_utc": str(args.day or args.start_day)}))
+            return
+        client = connect()
+        for day in days:
+            print(json.dumps(run(client, args.state, day), sort_keys=True), flush=True)
+
+
+if __name__ == "__main__":
+    main()
