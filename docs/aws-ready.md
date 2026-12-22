@@ -169,5 +169,6 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
 
 1. 게시자가 AWS에 올리는 전체 tenant 집합을 `portal_tenant_ids`에 반영한다. 목록 변경은 게시자 설정과 함께 검토한다. lease는 DB writer만, heartbeat는 observability hub의 Watchdog만 나타낸다.
 2. `public_status_enabled=true`를 적용한다. `terraform output -raw public_status_url`로 발행된 주소를 조회한다. AWS portal Lambda에는 자동 연결되고 거점 portal은 선택적으로 `portalWeb.publicStatusURL`에 넣는다.
+   이 Lambda도 `reserved_concurrent_executions = 1`을 쓴다. apply 전 §7.3의 동시 실행 한도 확인을 수행한다.
 3. `curl --fail`로 `service.state`, `data.state`, `data.as_of`, `last_checked_at`을 검증한다. 대상 하나가 누락되면 checking이며 모두 있으면 가장 오래된 시각을 기준으로 180초를 초과한 데이터를 stale로 본다. OAC가 `public/status.json`만 읽을 수 있는지와 30초 TTL을 확인한다. Lambda가 멈추면 portal은 3분 뒤 확인 중으로 표시한다.
 4. 롤백 시 거점의 상태 URL을 거둔 뒤 승인된 plan에서 `public_status_enabled=false`로 돌아간다. AWS portal과 거점 portal의 기본 화면이 응답하는지 확인한다.
