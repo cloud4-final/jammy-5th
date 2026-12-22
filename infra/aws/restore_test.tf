@@ -240,7 +240,6 @@ resource "aws_scheduler_schedule" "restore_test" {
         LaunchTemplateId = aws_launch_template.restore_test[0].id
         Version          = tostring(aws_launch_template.restore_test[0].latest_version)
       }
-      ClientToken = "<aws.scheduler.execution-id>"
     })
     retry_policy {
       maximum_event_age_in_seconds = 60
