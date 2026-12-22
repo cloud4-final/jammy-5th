@@ -476,7 +476,7 @@ if [ $DRY = 1 ]; then
   plan "B 입구 닫기: ingest-b 0, Pod 0개 확인 (최대 60초)"
   plan "raw-b processor 남은 것 0 확인 (최대 60초). 0이 아니면 lease 전환 안 하고 ingest-b 원래대로"
   plan "B 마지막 시간 봉인 ($SEAL_OWNER, $SEAL_PROFILE): 보관 대기 0 → archiver-b 끄기 → raw-b/AWS 회차별 대조 → archiver seal. 실패하면 '봉인 미완료'로 남기고 계속"
-  plan "lease 전환: holder B→A, epoch $L_EPOCH→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
+  plan "lease 전환: holder B→A, epoch ${L_EPOCH}→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
   plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인. publisher가 있으면 0으로 줄이고 Pod 0개 확인"
   plan "db-b2 정상 종료, db-main이 종료 체크포인트까지 WAL을 재생했는지 확인"
   plan "승격 직전 A 만료 lease·이번 epoch, A/B 앱 Pod 0개와 B 종료 증거를 다시 확인"

@@ -146,7 +146,7 @@ if [ $DRY = 1 ]; then
   plan "사람 승인: 'B로 승격' 입력"
   plan "B Flux 멈춤(Kustomization·HelmRelease)과 이미 시작된 적용이 끝날 때까지 기다림(최대 5분, 못 멈추거나 안 끝나면 여기서 멈춤), A Flux는 닿으면 멈춤"
   plan "안전 점검 도구 (${SAFETY_TOOL:-아직 연결 안 됨, 건너뜀})"
-  plan "lease 인수: holder A→B, epoch $L_EPOCH→$((L_EPOCH + 1)) (operator MFA)"
+  plan "lease 인수: holder A→B, epoch ${L_EPOCH}→$((L_EPOCH + 1)) (operator MFA)"
   plan "db-b2 승격(pg_promote), 쓰기 확인, 복제 설정 지우기"
   plan "AWS로 WAL 보내기 검사(pgbackrest check), 새 전체 백업 시작"
   plan "dispatcher·processor·archiver-b 0→1, ingest-b·instruction-api 다시 시작, 앱 4개 준비 기다림 (archiver-b는 실패해도 '보관 미완료'로 진행)"
