@@ -205,6 +205,10 @@ def main(argv):
             BytesIO(blob), columns=["event_id", "event_time", "ingest_id"]).to_pylist())
     elif operation == "dedupe_ok":
         reply = dedupe(request)
+    elif operation == "storage":
+        from recovery_storage import read_storage
+
+        reply = read_storage(request, open_a_db)
     else:
         raise ValueError(f"{operation}: the approved production backend is not connected")
     print(json.dumps(reply, sort_keys=True))

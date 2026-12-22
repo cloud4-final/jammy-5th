@@ -24,4 +24,9 @@
 - `b_archive`는 `{"plan": {...}}`을 표준 입력으로 받는다. Airflow 실행 환경에서는 기존 AWS 인증을 재사용한다. 봉인, 모든 Parquet 해시와 대상 시간, 고유 이벤트 ID 대조를 마친 뒤에만 `not_needed_b_sealed`를 반환한다.
 - `dedupe_ok`는 승인 계획에 있는 배치만 사용해 A DB의 processor 처리 시각을 읽는다. `recovery_apply.py`가 처리 기록의 완전성과 22시간 한도를 검사한다.
 
-쓰기 연동은 별도 단계다. A Garage·KV·분 집계의 대조, 재주입 Job, 최초 또는 보충 봉인, B1 읽기 확인, S3 기록 중 하나라도 실제 운영 연결이 준비되지 않으면 `apply`가 중단된다.
+## 쓰기 전후의 저장 대조와 Job 준비
+
+- `storage`는 원본 manifest 파일의 SHA-256을 승인 계획과 대조한다. A Garage의 같은 시간 `raw`·`raw-late`에서 manifest와 Parquet을 읽고, B의 기존 전용 JetStream KV 영수증 및 A DB `summary_1m`과 비교한다. 다른 본문, 중복 ID, 영수증 없이 생긴 행, 변경된 조회 목록은 중단 사유다.
+- 런타임에는 `JAMMY_RECOVERY_RAW_MANIFEST`, `JAMMY_RECOVERY_RECEIPTS_URL_FILE`의 소유자 전용 파일, `JAMMY_RECOVERY_GARAGE_READ_PROFILE`, `JAMMY_RECOVERY_GARAGE_CA`, 승인된 A 읽기 DSN을 사용한다. 계정 값은 소스에 저장하지 않는다.
+- `recovery_write.py`는 기존 선택 렌더러로 첫 1배치와 이후 최대 120배치의 Job을 준비한다. 렌더 결과의 대상·epoch·이미지·Secret 참조·선택 배치를 검증한다. Job은 한 번만 생성하며 응답이 모호하면 저장본을 대조할 때까지 다시 보내지 않는다. S3 계획과 영수증은 계획마다 고정 키를 사용하고 조건부로 저장한다.
+- Job 제출과 S3 기록 함수는 모의 백엔드 검증 단계다. 운영 `apply`는 A 봉인과 B1 최종 읽기 등의 실제 쓰기 연결과 현장 승인 조건이 충족될 때까지 드라이버에서 쓰기 호출을 거부한다.
