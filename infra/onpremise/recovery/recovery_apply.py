@@ -175,6 +175,11 @@ class Recovery:
         self.state.update(status="b1_recovery_verified", seal_sha256=checksum)
         save(self.path, self.state)
 
+    def check_write_backend(self):
+        readiness = self.call("write_ready")
+        if readiness.get("status") != "ready":
+            raise Blocked("운영 재주입·봉인·B1 연동이 모두 준비된 뒤 실행하세요.")
+
     def apply(self, stage):
         if stage == "rest" and "first" not in self.state["completed"]:
             raise Blocked("첫 1배치 저장 검증을 끝낸 뒤 rest 승인을 받으세요.")
@@ -189,6 +194,7 @@ class Recovery:
                 return archived
             if archived != "verified_incomplete":
                 raise Blocked("AWS B 원본이 실제로 미봉인·일부 누락인 상태인지 검증하지 못했습니다.")
+        self.check_write_backend()
         self.state["approvals"].setdefault(stage, datetime.now(timezone.utc).isoformat())
         save(self.path, self.state)
 

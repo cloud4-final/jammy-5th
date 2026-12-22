@@ -30,3 +30,9 @@
 - 런타임에는 `JAMMY_RECOVERY_RAW_MANIFEST`, `JAMMY_RECOVERY_RECEIPTS_URL_FILE`의 소유자 전용 파일, `JAMMY_RECOVERY_GARAGE_READ_PROFILE`, `JAMMY_RECOVERY_GARAGE_CA`, 승인된 A 읽기 DSN을 사용한다. 계정 값은 소스에 저장하지 않는다.
 - `recovery_write.py`는 기존 선택 렌더러로 첫 1배치와 이후 최대 120배치의 Job을 준비한다. 렌더 결과의 대상·epoch·이미지·Secret 참조·선택 배치를 검증한다. Job은 한 번만 생성하며 응답이 모호하면 저장본을 대조할 때까지 다시 보내지 않는다. S3 계획과 영수증은 계획마다 고정 키를 사용하고 조건부로 저장한다.
 - Job 제출과 S3 기록 함수는 모의 백엔드 검증 단계다. 운영 `apply`는 A 봉인과 B1 최종 읽기 등의 실제 쓰기 연결과 현장 승인 조건이 충족될 때까지 드라이버에서 쓰기 호출을 거부한다.
+
+## 운영 서버에서 쓰기 없이 확인
+
+- `check --epoch EPOCH --driver /path/to/recovery_driver.py`는 저장한 계획의 AWS B 봉인 조회를 다시 실행한다. B에 이미 완전하게 봉인돼 있으면 A를 조회하거나 쓰지 않는다. B가 미봉인인 경우 A lease·수신 앱·읽기 전용 DB 연결을 확인하고 쓰기 연동 상태도 출력한다. `--driver` 없이 실행하면 저장한 계획과 epoch만 확인한다.
+- `recovery_b1.py`는 B1 scheduler의 Garage 읽기 계정과 정산 입력 검증기를 사용한다. 검증한 B 원본 CSV와 기존 A 봉인·보충 봉인의 키별 해시를 받아 동일 시간의 Parquet 본문까지 비교한다. CSV 해시, 기존 봉인 해시, 설비별 정산 입력 승인, 이벤트 누락·중복 0을 확인하며 DB와 S3에는 쓰지 않는다.
+- 기본 운영 드라이버의 `write_ready`는 A 봉인 게시와 B1 확인 경로가 실제 실행 흐름에 배치될 때까지 쓰기를 막는다. 이 상태에서는 재주입 계획을 AWS에 남기거나 Job을 생성하지 않는다.
