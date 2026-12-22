@@ -14,7 +14,7 @@ def stale(s3, bucket, key, now):
     try:
         modified = s3.head_object(Bucket=bucket, Key=key)["LastModified"]
     except ClientError as exc:
-        if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+        if exc.response["ResponseMetadata"]["HTTPStatusCode"] not in (403, 404):
             raise
         return True
     return now - modified > LIMIT

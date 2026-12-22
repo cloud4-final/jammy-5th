@@ -25,6 +25,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
 |---|---|
 | `site_public_cidrs`, `alert_email`, `slack_team_id`, `slack_channel_id` | `infra/aws/terraform.tfvars` |
 | 기능 flag, `portal_tenant_ids`, `portal_web_image` | `infra/aws/terraform.tfvars` |
+| 선택: `portal_plants_enabled`, `relay_count`, `restore_test_volume_gib`, `restore_test_cipher_kms_key_arn` | `infra/aws/terraform.tfvars` |
 | `jammy/portal-users`, 선택 `jammy/portal-plants` 값 | `aws secretsmanager put-secret-value` |
 | SNS 구독 확인(`jammy-alerts`, `us-east-1` healthz topic) | 수신 메일 |
 
@@ -122,7 +123,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
 3. `jammy/portal-users`에 운영 계정과 tenant 매핑을 넣는다. 설비 매핑을 쓸 때만 `portal_plants_enabled=true`로 이름을 만든 뒤 `jammy/portal-plants`를 넣는다. username에는 `:`를 쓸 수 없고 좌표는 위도 33.0~38.7, 경도 125.6~129.8 안이어야 한다.
 
    ```sh
-   # portal-users.json  {"<user>":{"password":"<pw>","tenant":"<tenant_id>"}}
+   # portal-users.json  {"<user>":{"password":"<pw>","tenant_id":"<tenant_id>"}}
    # portal-plants.json {"<asset_id>":{"name":"<name>","lat":<lat>,"lon":<lon>}}
    aws secretsmanager put-secret-value --secret-id jammy/portal-users --secret-string file://portal-users.json
    aws secretsmanager put-secret-value --secret-id jammy/portal-plants --secret-string file://portal-plants.json
@@ -141,25 +142,33 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
    curl -sS -m 5 https://portal-origin.jammy.cloud/healthz                               # timeout (CloudFront만 허용)
    ```
    브라우저(Safari 포함)에서 로그인, tenant 분리, 5초 갱신, history, report를 확인한다. origin 확인은 SSM Session Manager에서 `journalctl -u cloud-final`, `certbot certificates`, `systemctl list-timers certbot.timer relay-health.timer`로 한다.
-7. image 배포와 rollback: `portal_web_image`를 바꿔 적용한 뒤 tag 대상으로 `relay-apply`를 실행한다. rollback은 이전 digest로 같은 절차를 쓴다.
+7. image 배포와 rollback: `portal_web_image`를 바꿔 적용한 뒤 tag 대상으로 `relay-apply`를 실행한다. 새 image의 `/healthz`가 실패하면 `relay-apply`는 직전 image를 다시 띄우고 실패로 끝난다. 이때도 SSM parameter는 새 digest이므로 이전 digest로 되돌려 적용해야 교체 instance가 같은 image를 쓴다. rollback은 이전 digest로 같은 절차를 쓴다.
    ```sh
    aws ssm send-command --region ap-northeast-2 --document-name AWS-RunShellScript \
      --targets Key=tag:Role,Values=portal-relay --max-concurrency 1 --max-errors 0 \
      --parameters 'commands=["sudo /usr/local/bin/relay-apply"]'
    ```
-8. 자동 교체: relay는 `min=max=1` Auto Scaling group이다. EC2 상태 검사 실패, 또는 `/healthz`가 30초 간격으로 4회 연속 실패하면 교체한다(기동 후 10분은 유예). 새 instance는 EIP를 다시 연결하고 `jammy/portal-origin-tls-<zone>`의 인증서를 재사용하므로 Let's Encrypt 재발급이 없다. 적용 뒤 1회 교체를 시험한다.
+8. 자동 교체: relay는 `min=max=1` Auto Scaling group이다. EC2 상태 검사 실패, 또는 `/healthz`가 30초 간격으로 4회 연속 실패하면 교체한다(기동 후 10분은 유예). EIP 연결, package 설치, 인증서 발급이 실패한 instance는 15분 뒤 스스로 종료되고 교체된다. 새 instance는 EIP를 다시 연결하고 `jammy/portal-origin-tls-<zone>`의 인증서를 재사용하므로 Let's Encrypt 재발급이 없다. 적용 뒤 1회 교체를 시험한다.
    ```sh
    aws autoscaling terminate-instance-in-auto-scaling-group --region ap-northeast-2 \
      --instance-id <relay instance id> --no-should-decrement-desired-capacity
    ```
    수 분 뒤 `/healthz` 200과 `journalctl -u cloud-final`에 새 인증서 발급이 없는지 확인한다. `portal_web_image` 오류처럼 교체로 고쳐지지 않는 원인이면 교체가 반복되므로 이전 digest로 되돌린다.
-9. `relay_count=2`는 AZ c에 두 번째 Auto Scaling group, EIP, `portal-origin-c.jammy.cloud`를 만들고 CloudFront origin group으로 대기시킨다. 사용 전 한 대를 종료해 failover를 확인한다. AMI, instance type, user-data 변경 apply는 instance를 교체하며 2대도 동시에 교체되어 수 분 끊길 수 있다. 작업 창에서 적용한다.
+9. `relay_count=2`는 AZ c에 두 번째 Auto Scaling group, EIP, `portal-origin-c.jammy.cloud`를 만들고 CloudFront origin group으로 대기시킨다. 사용 전 한 대를 종료해 failover를 확인한다. 1대 구성에서 AMI, instance type, user-data 변경 apply는 instance를 교체해 수 분 끊긴다. 2대 구성은 apply가 instance를 교체하지 않는다. §6.8의 명령으로 한 대를 종료하고 `/healthz` 200을 확인한 뒤 다음 대를 종료한다.
 10. 부하 시험: 시험 key를 쓰는 별도 조건에서 SSE 1,000 연결 30분과 교체 1회를 확인하고 polling 1,000 연결을 짧게 확인한다. 화면이 polling으로 오래 남으면 CloudFront 요청 비용이 월 약 $200까지 늘 수 있으므로 CloudFront 요청 수를 확인한다.
-11. rollback: `portal_web_enabled=false`를 적용한다. 거점 동작은 영향이 없다. plan에 삭제가 있으므로 `terraform-plan` CI의 삭제 감지가 실패하는 것이 정상이다. `portal_foundation_enabled`와 `portal_plants_enabled`는 끄지 않는다. 끄면 secret이 30일 삭제 예약되어 다시 켤 때 apply가 실패한다. 복구는 `aws secretsmanager restore-secret` 뒤 `terraform import 'aws_secretsmanager_secret.portal_web["portal-users"]' <ARN>`이다.
+11. rollback: `portal_web_enabled=false`를 적용한다. 거점 동작은 영향이 없다. plan에 삭제가 있으므로 `terraform-plan` CI의 삭제 감지가 실패하는 것이 정상이다. `portal_foundation_enabled`와 `portal_plants_enabled`는 끄지 않는다. 끄면 secret이 30일 삭제 예약되어 다시 켤 때 apply가 실패한다. 이미 껐다면 flag를 `true`로 되돌리고 apply 전에 복구와 import를 한다.
+   ```sh
+   aws secretsmanager restore-secret --secret-id jammy/portal-users
+   terraform -chdir=infra/aws import 'aws_secretsmanager_secret.portal_web["portal-users"]' \
+     "$(aws secretsmanager describe-secret --secret-id jammy/portal-users --query ARN --output text)"
+   aws secretsmanager restore-secret --secret-id jammy/portal-plants
+   terraform -chdir=infra/aws import 'aws_secretsmanager_secret.portal_web["portal-plants"]' \
+     "$(aws secretsmanager describe-secret --secret-id jammy/portal-plants --query ARN --output text)"
+   ```
 
 ## 7. 외부 상태 게시
 
-1. 게시자가 AWS에 올리는 전체 tenant 집합을 `portal_tenant_ids`에 반영한다. lease는 DB writer만, heartbeat는 observability hub의 Watchdog만 나타낸다.
+1. 게시자가 AWS에 올리는 전체 tenant 집합을 `portal_tenant_ids`에 반영한다. 한 tenant라도 `latest.json`이 없으면 전체 `data.state`가 `checking`이므로 새 tenant는 첫 게시를 확인한 뒤 추가한다. lease는 DB writer만, heartbeat는 observability hub의 Watchdog만 나타낸다.
 2. apply 전 `aws lambda get-account-settings --query AccountLimit`로 동시 실행 한도를 확인한다(`reserved_concurrent_executions = 1`). `public_status_enabled=true`를 적용한다. relay에 `PORTAL_PUBLIC_STATUS_KEY`가 추가되어 instance가 교체된다.
 3. `public/status.json`의 `service.state`, `data.state`, `data.as_of`, `last_checked_at`을 확인한다. 180초를 넘은 데이터는 stale이고 Lambda가 멈추면 portal은 3분 뒤 확인 중으로 표시한다. 거점 portal에 표시할 공개 URL은 제공하지 않는다.
 4. rollback은 `public_status_enabled=false`를 적용한다.

@@ -58,9 +58,12 @@ class SiteStopTest(unittest.TestCase):
     def test_missing_object_is_stopped(self):
         self.assertTrue(handler.stale(S3(error=404), "b", "k", NOW))
 
+    def test_forbidden_means_missing_without_list_permission(self):
+        self.assertTrue(handler.stale(S3(error=403), "b", "k", NOW))
+
     def test_other_errors_are_not_hidden(self):
         with self.assertRaises(ClientError):
-            handler.stale(S3(error=403), "b", "k", NOW)
+            handler.stale(S3(error=500), "b", "k", NOW)
 
 
 if __name__ == "__main__":

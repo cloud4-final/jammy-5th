@@ -43,9 +43,6 @@ resource "aws_iam_role_policy" "site_stop" {
         Effect = "Allow", Action = "s3:GetObject", Resource = "${aws_s3_bucket.portal[0].arn}/${local.portal_live}"
       },
       {
-        Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.portal[0].arn
-      },
-      {
         Effect    = "Allow", Action = "cloudwatch:PutMetricData", Resource = "*"
         Condition = { StringEquals = { "cloudwatch:namespace" = "Jammy/Portal" } }
       },

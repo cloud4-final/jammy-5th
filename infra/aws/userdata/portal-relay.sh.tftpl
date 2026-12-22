@@ -1,17 +1,20 @@
 #!/bin/bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+trap '[ $? -eq 0 ] || shutdown -P +15' EXIT
 apt-get update
 apt-get install -y docker.io nginx certbot python3-certbot-dns-route53
 snap install aws-cli --classic
 
 imds_token=$(curl -fsS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
 instance_id=$(curl -fsS -H "X-aws-ec2-metadata-token: $imds_token" http://169.254.169.254/latest/meta-data/instance-id)
+attached=
 for _ in 1 2 3 4 5 6; do
   /snap/bin/aws ec2 associate-address --region ap-northeast-2 --allocation-id ${allocation_id} \
-    --instance-id "$instance_id" --allow-reassociation && break
+    --instance-id "$instance_id" --allow-reassociation && { attached=yes; break; }
   sleep 10
 done
+[ -n "$attached" ]
 
 mkdir -p /etc/systemd/journald.conf.d /etc/jammy
 printf '[Journal]\nSystemMaxUse=500M\n' > /etc/systemd/journald.conf.d/jammy.conf
@@ -28,14 +31,22 @@ cat > /usr/local/bin/relay-apply <<'APPLY'
 set -euo pipefail
 image=$(/snap/bin/aws ssm get-parameter --region ap-northeast-2 --name ${image_param} --query Parameter.Value --output text | cat)
 docker pull "$image"
-docker rm -f portal-web >/dev/null 2>&1 || true
-docker run -d --name portal-web --restart=always --network host --ulimit nofile=65535:65535 \
-  --log-driver journald --env-file /etc/jammy/portal-web.env "$image"
-for _ in $(seq 30); do
-  curl -fsS http://127.0.0.1:8080/healthz >/dev/null && exit 0
-  sleep 1
-done
+previous=$(docker inspect --format '{{.Config.Image}}' portal-web 2>/dev/null || true)
+start() {
+  docker rm -f portal-web >/dev/null 2>&1 || true
+  docker run -d --name portal-web --restart=always --network host --ulimit nofile=65535:65535 \
+    --log-driver journald --env-file /etc/jammy/portal-web.env "$1" || return 1
+  for _ in $(seq 30); do
+    curl -fsS http://127.0.0.1:8080/healthz >/dev/null && return 0
+    sleep 1
+  done
+  return 1
+}
+start "$image" && exit 0
 echo "portal-web healthz failed: $image" >&2
+if [ -n "$previous" ] && [ "$previous" != "$image" ]; then
+  start "$previous" && echo "portal-web restored: $previous" >&2
+fi
 exit 1
 APPLY
 chmod 755 /usr/local/bin/relay-apply
@@ -64,14 +75,17 @@ chmod 755 /usr/local/bin/tls-save
 
 if stored=$(/snap/bin/aws secretsmanager get-secret-value --region ap-northeast-2 --secret-id ${tls_secret} \
   --query SecretBinary --output text | cat); then
-  base64 -d <<<"$stored" | tar -xzf - -C /etc/letsencrypt
+  base64 -d <<<"$stored" | tar -xzf - -C /etc/letsencrypt ||
+    rm -rf /etc/letsencrypt/accounts /etc/letsencrypt/archive /etc/letsencrypt/live /etc/letsencrypt/renewal
 fi
 
+issued=
 for _ in 1 2 3 4 5 6; do
   certbot certonly --dns-route53 -d ${host} -m ${email} --agree-tos --non-interactive \
-    --keep-until-expiring --deploy-hook /usr/local/bin/tls-save && break
+    --keep-until-expiring --deploy-hook /usr/local/bin/tls-save && { issued=yes; break; }
   sleep 60
 done
+[ -n "$issued" ]
 
 install -m 600 /dev/null /etc/nginx/nginx.conf
 cat > /etc/nginx/nginx.conf <<NGINX

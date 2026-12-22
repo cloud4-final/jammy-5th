@@ -225,6 +225,8 @@ resource "aws_launch_template" "portal_relay" {
   instance_type          = var.relay_instance_type
   update_default_version = true
 
+  instance_initiated_shutdown_behavior = "terminate"
+
   iam_instance_profile { name = aws_iam_instance_profile.portal_relay[0].name }
 
   network_interfaces {
@@ -304,9 +306,13 @@ resource "aws_autoscaling_group" "portal_relay" {
     version = aws_launch_template.portal_relay[each.key].latest_version
   }
 
-  instance_refresh {
-    strategy = "Rolling"
-    preferences { min_healthy_percentage = 0 }
+  dynamic "instance_refresh" {
+    for_each = var.relay_count == 1 ? [1] : []
+
+    content {
+      strategy = "Rolling"
+      preferences { min_healthy_percentage = 0 }
+    }
   }
 
   depends_on = [aws_iam_role_policy.portal_relay]

@@ -61,7 +61,7 @@ jobs:
           terraform show -json tfplan | jq -e '
             [ .resource_changes[]?
               | select(.change.actions | index("delete"))
-              | select(.address | test("^([a-z0-9_]+\\.(monthly|files_downloaded|files|portal|portal_history|portal_web|portal_publisher|portal_relay|portal_origin|portal_viewer|portal_origin_tls|site_stop|public_status|restore_test|restore_scheduler|restore_watchdog)(\\[|$))"))
+              | select(.address | test("^([a-z0-9_]+\\.(monthly|files_downloaded|files|portal[a-z_]*|site_stop|public_status|restore_test|restore_scheduler|restore_watchdog)(\\[|$))"))
             ] | length == 0' >/dev/null || {
               echo 'AWS-ready resource removal or replacement requires explicit review. Verify AWS_READY_PLAN_TFVARS.' >&2
               exit 1

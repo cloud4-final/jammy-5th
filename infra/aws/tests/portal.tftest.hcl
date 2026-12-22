@@ -61,6 +61,11 @@ run "two_relays_fail_over" {
     condition     = keys(aws_autoscaling_group.portal_relay) == ["a", "c"] && length(aws_cloudfront_distribution.portal_viewer[0].origin_group) == 1
     error_message = "Two relays sit behind one origin group."
   }
+
+  assert {
+    condition     = alltrue([for group in aws_autoscaling_group.portal_relay : length(group.instance_refresh) == 0])
+    error_message = "Two relays are replaced one at a time, never by the same apply."
+  }
 }
 
 run "site_stop_alarm_without_relay" {
