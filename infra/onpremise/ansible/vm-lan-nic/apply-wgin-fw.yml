@@ -1,7 +1,7 @@
 ---
 # 수신기 VM(app-a1·app-a2)의 wg-in 입구 터널 표(inet jammy_wgin): 새 연결에 표시(0x71·0x72)를 붙여
 # 응답이 들어온 wg-in으로 나가게 하고, 31801·31802·ICMP·그 밖을 카운터로 센다. MSS 1240 고정.
-# 12/18 서버 파일(/etc/jammy/wgin-fw.nft, jammy-wgin-fw.service)과 md5가 같게 옮겼다.
+# 12/22부터 두 VM이 wg-in1·wg-in2를 모두 가져서 표도 두 VM이 같다 (VIP가 옮겨 가도 응답 경로 유지).
 # wg-in 설정(/etc/wireguard/wg-in*.conf)은 키 때문에 배포하지 않는다 (../../hosts/app-a*/wireguard/ 사본).
 # 표가 바뀔 때만 서비스를 다시 시작한다 (표를 지우고 다시 올림, 카운터가 0이 됨).
 # 실행 예 (vm-lan-nic 폴더에서):

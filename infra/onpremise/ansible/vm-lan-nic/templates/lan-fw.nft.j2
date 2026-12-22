@@ -12,6 +12,7 @@ table inet jammy_lan {
     iifname @lan_if ct state established,related accept
     iifname @lan_if udp dport { {{ lan_allow_udp | join(', ') }} } accept
     iifname @lan_if meta l4proto icmp accept
+    iifname @lan_if ip saddr { {{ lan_vrrp_from | join(', ') }} } ip protocol 112 counter accept
     iifname @lan_if counter drop
   }
   # NodePort는 input이 아니라 forward로 지나가므로 여기서도 막는다.

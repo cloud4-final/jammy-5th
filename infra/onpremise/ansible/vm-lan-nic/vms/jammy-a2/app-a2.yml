@@ -11,8 +11,26 @@ lan_nics:
   - name: eth-v20
     bridge: br-v20
     mac: "52:54:00:a8:14:17"
-    addresses: [192.168.20.23/24, 192.168.20.10/24]   # .10 = VIP2
-# wg-in 입구 터널 (apply-wgin-fw.yml). 다정 jammy-load(10.100.7.1)에서 들어옴
-wgin_if: wg-in2
-wgin_mark: "0x72"
-wgin_port: 31802
+    addresses: [192.168.20.23/24]
+# VRRP(프로토콜 112)를 받을 상대 주소
+lan_vrrp_from: [192.168.10.22, 192.168.10.23, 192.168.20.22, 192.168.20.23]
+# keepalived VIP (apply-vip.yml). 주 150 / 예비 100. preempt_delay는 주에만 둔다.
+vip_node_ip: 10.11.30.2
+vips:
+  - name: VIP1
+    nic: eth-v10
+    vrid: 51
+    priority: 100
+    address: 192.168.10.10/24
+    self: 192.168.10.23
+    peer: 192.168.10.22
+    check: 1
+  - name: VIP2
+    nic: eth-v20
+    vrid: 52
+    priority: 150
+    preempt_delay: 30
+    address: 192.168.20.10/24
+    self: 192.168.20.23
+    peer: 192.168.20.22
+    check: 2

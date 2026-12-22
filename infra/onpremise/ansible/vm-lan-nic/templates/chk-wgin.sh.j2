@@ -1,0 +1,4 @@
+#!/bin/bash
+ip link show up "wg-in$1" 2>/dev/null | grep -q . || exit 1
+code=$(curl -s -o /dev/null --max-time 2 -w '%{http_code}' "http://{{ vip_node_ip }}:3180$1/")
+[ "$code" != "000" ]

@@ -1,0 +1,16 @@
+global_defs {
+  router_id {{ vm_name }}
+  script_user root
+  enable_script_security
+}
+{% for n in [1, 2] %}
+vrrp_script chk_wgin{{ n }} {
+  script "/etc/keepalived/chk-wgin.sh {{ n }}"
+  interval 3
+  timeout 4
+  fall 3
+  rise 3
+  weight -60
+}
+{% endfor %}
+include /etc/keepalived/conf.d/*.conf
