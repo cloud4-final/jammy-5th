@@ -152,7 +152,7 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
    aws secretsmanager put-secret-value --secret-id jammy/dashboard-hmac --secret-string file://dashboard-hmac.txt
    ```
 3. release commit와 GHCR digest를 기록하고 `infra/aws/scripts/fetch_lambda.sh operator-dashboard sha256:<digest>`를 실행한다. 두 앱 digest와 운영 flags를 공유 state plan 입력에 함께 기록한다. `operator_ui_enabled=true`를 적용하되 공개와 쓰기 flag는 off로 둔다. S3 route table, Secrets Manager endpoint, edge private DNS 및 SG를 확인한다.
-   snapshot Lambda는 `reserved_concurrent_executions = 1`을 쓴다. apply 전 `aws lambda get-account-settings --query AccountLimit`로 동시 실행 한도를 확인한다. AWS는 비예약 동시 실행 100을 남겨야 예약을 허용하므로 §8까지 켜려면 `UnreservedConcurrentExecutions`가 102 이상이어야 한다. 부족하면 Service Quotas에서 상향한다.
+   snapshot Lambda는 `reserved_concurrent_executions = 1`을 쓴다. apply 전 `aws lambda get-account-settings --query AccountLimit`로 동시 실행 한도를 확인한다. `operator_ui_reserved_concurrency`의 기본값 `-1`은 예약하지 않으며 권장값은 `50`이다. 초과 요청은 429다. 비예약 동시 실행 100을 남겨야 하므로 `UnreservedConcurrentExecutions`는 아직 예약하지 않은 값의 합계(snapshot 1, public status 1, 권장값 사용 시 portal 100·운영 50) + 100 이상이어야 한다. 처음부터 모두 켜면 252 이상이다. 부족하면 Service Quotas에서 상향한다.
 4. 두 edge에서 SSM Run Command로 `sudo /usr/local/bin/haproxy-apply`를 순차 실행한다. 각 edge의 SSM 적용 버전, 설정 검사와 reload 성공을 기록하고 다음 edge로 넘어간다. edge user_data나 EC2 교체는 필요 없다. AWS snapshot Lambda의 1분 갱신과 기본 API 4종, `basis_as_of`, 별도 `generated_at`, S3 gateway 접근을 확인한다. 한 edge에서 연결 오류·timeout·5xx가 발생해도 읽기가 이어지는지, 양쪽이 실패할 때 snapshot만 반환되고 상세·다른 query는 503인지 확인한다.
    ```sh
    for edge in jammy-edge-a jammy-edge-c; do
