@@ -13,7 +13,7 @@ backend dashboard_read
     balance roundrobin
     option httpchk GET /
     http-check expect status 401
-    retry-on conn-failure empty-response response-timeout 500 502 503 504
+    retry-on conn-failure empty-response response-timeout
     timeout connect 1s
     timeout server 2s
     default-server inter 3s fall 3 rise 2

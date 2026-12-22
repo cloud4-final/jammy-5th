@@ -61,9 +61,21 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
 
 ## 3. 비용 경보와 files 보존
 
-1. 수신자에게 `jammy-alerts` SNS 이메일 구독 확인을 받고, AWS Budget 메일도 실제로 받는지 확인한다. 비용 경보를 열 때 `aws_cost_guard_enabled=true`를 적용한다. 기본 한도는 월 USD 100, bucket 다운로드 50 GiB/일이다. `BytesDownloaded`는 청구 egress와 별개이고, 유료 S3 request metric을 사용하며 지표가 누락되면 이 알람은 정상으로 처리된다. 하루 단위 집계의 평가 지연을 감안한다.
+1. 수신자에게 `jammy-alerts` SNS 이메일 구독 확인을 받고, AWS Budget 메일도 실제로 받는지 확인한다. 비용 경보를 열 때 `aws_cost_guard_enabled=true`를 적용한다. 기본 한도는 월 USD 70, bucket 다운로드 50 GiB/일이다. `BytesDownloaded`는 청구 egress와 별개이고, 유료 S3 request metric을 사용하며 지표가 누락되면 이 알람은 정상으로 처리된다. 하루 단위 집계의 평가 지연을 감안한다.
 2. #218 담당자와 `portal-reports/settlement/` 및 원본의 복구 창을 확인한 뒤 `files_lifecycle_enabled=true`를 적용한다. `get-bucket-lifecycle-configuration`에서 기존 버전 포함 noncurrent 1일, 미완료 멀티파트 7일, delete marker 정리와 `jammy-meter/`의 128 KiB 이상 객체 30일 전환을 확인한다. 전환량은 실제 객체 크기 분포로 산정한다.
 3. 롤백은 해당 flag를 끄고 승인된 plan을 적용한다. 이미 만료된 버전은 복구할 수 없으며, 이미 전환된 객체의 클래스는 자동 복구되지 않는다.
+
+`monthly_budget_usd`는 portal만이 아니라 AWS 계정 전체 비용의 월 한도다. 현재 기반 비용에 아래 표의 예상 증가분과 여유를 더해 `terraform.tfvars`에 설정하고, 접속 규모가 바뀌면 다시 맞춘다. 표는 화면을 계속 열어 둔 동시 접속자 기준의 월 비용 **추정**이며 단가 미검증, 부하 미측정이다. 24×7은 상시, 8h는 하루 8시간 × 22일이다.
+
+| 동시 접속 | 사업자 portal 24×7 | 사업자 portal 8h | 운영 dashboard 24×7 | 운영 dashboard 8h |
+|---|---|---|---|---|
+| 10 | - | - | 약 $2 | 약 $0 |
+| 100 | - | - | 약 $210 | 약 $30 |
+| 500 | 약 $220 | 약 $40 | 약 $1,600 | 약 $290 |
+| 1,000 | 약 $470 | 약 $100 | 약 $3,400 | 약 $720 |
+| 5,000 | 약 $2,700 | 약 $570 | 약 $17,400 | 약 $4,200 |
+
+`-`는 산정하지 않은 칸이다. 접속자와 무관한 고정비는 Secrets Manager interface endpoint 약 $19, secret 4개 약 $1.6, private zone 약 $0.5, snapshot·status Lambda 약 $1이다.
 
 ## 4. A 원본 사본 준비
 
@@ -114,6 +126,8 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
    선행 PR은 게시와 portal reader의 [jammy-application #138](https://github.com/cloud4-final/jammy-application/pull/138), chart와 site values의 [jammy-k8s #143](https://github.com/cloud4-final/jammy-k8s/pull/143)이다. §5의 B 게시자도 같은 두 PR이 필요하다.
 
    `infra/aws/build/`는 gitignore 대상이다. `portal_web_enabled` 또는 `operator_ui_enabled`를 켠 뒤에는 새 clone이나 다른 PC의 모든 `plan`/`apply` 전에 기록한 digest로 `fetch_lambda.sh`를 다시 실행한다.
+
+   `portal_web_reserved_concurrency`의 기본값 `-1`은 예약하지 않는다. 권장값은 `100`이다. 예약값은 이 Lambda의 동시 실행 상한이기도 하며 초과 요청은 429다. 설정 전 `aws lambda get-account-settings --query AccountLimit`를 확인한다. `UnreservedConcurrentExecutions`에서 새로 예약할 합계를 뺀 값이 100 이상이어야 하며 부족하면 Service Quotas에서 상향한다.
 5. foundation, 비밀 입력 및 AWS 게시가 확인되면 `portal_web_enabled=true`를 적용한다. CloudFront 기본 주소, 직접 접근 가능한 NONE Function URL의 앱 인증, `/healthz`, tenant 격리, history와 report 최신 파일을 검증한다. 실제 IAM에서 없는 객체의 403/404도 확인한다. custom DNS는 별도 작업에서 Route53 NS 세트와 위임, us-east-1 ACM CNAME과 발급을 확인한 다음 `portal_custom_domain=true`로 연다.
 6. 공유 state의 CI에 비밀 없는 JSON repository variable `AWS_READY_PLAN_TFVARS`와 대상별 SHA/digest를 담은 `AWS_READY_LAMBDA_IMAGES`(예제 `{"portal-web":{"commit":"<sha>","digest":"sha256:<digest>"}}`)를 같은 값으로 설정한다. CI 토큰에 GHCR package Read access를 부여한다. clean CI의 기본 off plan 및 운영 입력의 active plan을 각각 확인한다. 제거·교체 대상이 있는 plan은 작업자가 검토한다.
 7. UI 롤백은 기존 거점 포털로 되돌리고 승인된 작업 창에서 custom DNS 또는 `portal_web_enabled`를 끈다. publisher 롤백은 SOPS에서 AWS 게시를 끄며 기존 A Garage 게시를 확인한다. 저장된 객체의 보존이 필요하면 foundation을 유지한다.
@@ -138,7 +152,7 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
    aws secretsmanager put-secret-value --secret-id jammy/dashboard-hmac --secret-string file://dashboard-hmac.txt
    ```
 3. release commit와 GHCR digest를 기록하고 `infra/aws/scripts/fetch_lambda.sh operator-dashboard sha256:<digest>`를 실행한다. 두 앱 digest와 운영 flags를 공유 state plan 입력에 함께 기록한다. `operator_ui_enabled=true`를 적용하되 공개와 쓰기 flag는 off로 둔다. S3 route table, Secrets Manager endpoint, edge private DNS 및 SG를 확인한다.
-   snapshot Lambda는 `reserved_concurrent_executions = 1`을 쓴다. apply 전 `aws lambda get-account-settings --query AccountLimit`로 동시 실행 한도를 확인한다. AWS는 비예약 동시 실행 100을 남겨야 예약을 허용하므로 §8까지 켜려면 `UnreservedConcurrentExecutions`가 102 이상이어야 한다. 부족하면 Service Quotas에서 상향한다.
+   snapshot Lambda는 `reserved_concurrent_executions = 1`을 쓴다. apply 전 `aws lambda get-account-settings --query AccountLimit`로 동시 실행 한도를 확인한다. `operator_ui_reserved_concurrency`의 기본값 `-1`은 예약하지 않으며 권장값은 `50`이다. 초과 요청은 429다. 비예약 동시 실행 100을 남겨야 하므로 `UnreservedConcurrentExecutions`는 아직 예약하지 않은 값의 합계(snapshot 1, public status 1, 권장값 사용 시 portal 100·운영 50) + 100 이상이어야 한다. 처음부터 모두 켜면 252 이상이다. 부족하면 Service Quotas에서 상향한다.
 4. 두 edge에서 SSM Run Command로 `sudo /usr/local/bin/haproxy-apply`를 순차 실행한다. 각 edge의 SSM 적용 버전, 설정 검사와 reload 성공을 기록하고 다음 edge로 넘어간다. edge user_data나 EC2 교체는 필요 없다. AWS snapshot Lambda의 1분 갱신과 기본 API 4종, `basis_as_of`, 별도 `generated_at`, S3 gateway 접근을 확인한다. 한 edge에서 연결 오류·timeout·5xx가 발생해도 읽기가 이어지는지, 양쪽이 실패할 때 snapshot만 반환되고 상세·다른 query는 503인지 확인한다.
    ```sh
    for edge in jammy-edge-a jammy-edge-c; do

@@ -33,6 +33,16 @@ variable "operator_ui_viewer_origin" {
   }
 }
 
+variable "operator_ui_reserved_concurrency" {
+  type    = number
+  default = -1
+
+  validation {
+    condition     = var.operator_ui_reserved_concurrency >= -1
+    error_message = "operator_ui_reserved_concurrency must be -1 (unreserved) or a non-negative number."
+  }
+}
+
 locals {
   operator_ui_name       = "jammy-operator-ui"
   operator_snapshot_name = "jammy-operator-snapshot"
@@ -209,6 +219,8 @@ resource "aws_lambda_function" "operator_ui" {
   timeout          = 20
   memory_size      = 256
 
+  reserved_concurrent_executions = var.operator_ui_reserved_concurrency
+
   vpc_config {
     security_group_ids = [aws_security_group.operator_ui[0].id]
     subnet_ids         = [for subnet in aws_subnet.public : subnet.id]
@@ -218,6 +230,7 @@ resource "aws_lambda_function" "operator_ui" {
     variables = {
       AWS_LAMBDA_EXEC_WRAPPER       = "/opt/bootstrap"
       AWS_LWA_PORT                  = "8080"
+      AWS_LWA_ENABLE_COMPRESSION    = "true"
       AWS_LWA_READINESS_CHECK_PATH  = "/healthz"
       HTTP_PORT                     = "8080"
       DASHBOARD_USERS_FILE          = "secretsmanager://jammy/dashboard-users"
