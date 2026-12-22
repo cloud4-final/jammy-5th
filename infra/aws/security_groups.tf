@@ -35,6 +35,18 @@ resource "aws_security_group" "edge" {
     cidr_blocks = var.site_public_cidrs
   }
 
+  dynamic "ingress" {
+    for_each = aws_security_group.operator_ui
+
+    content {
+      description     = "Dashboard and snapshot Lambdas"
+      from_port       = 8082
+      to_port         = 8082
+      protocol        = "tcp"
+      security_groups = [ingress.value.id]
+    }
+  }
+
   egress {
     description = "All outbound" # 서버에서 밖으로 나가는 건 전부 허용
     from_port   = 0

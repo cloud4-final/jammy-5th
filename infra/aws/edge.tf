@@ -77,11 +77,21 @@ moved {
 
 # HAProxy 설정 원본 → SSM 파라미터 (#43)
 resource "aws_ssm_parameter" "haproxy_cfg" {
-  name  = "/jammy/edge/haproxy-cfg"
-  type  = "String"                                 # 비밀 아님 → 암호화 불필요
-  tier  = "Standard"                               # 무료, 최대 4KB
-  value = file("${path.module}/files/haproxy.cfg") # 레포 파일 내용을 그대로 올림
-  tags  = { Name = "jammy-edge-haproxy-cfg", Component = "edge" }
+  name = "/jammy/edge/haproxy-cfg"
+  type = "String"   # 비밀 아님 → 암호화 불필요
+  tier = "Standard" # 무료, 최대 4KB
+  value = var.operator_ui_enabled ? join("", [
+    file("${path.module}/files/haproxy.cfg"),
+    templatefile("${path.module}/files/haproxy-dashboard.cfg.tftpl", { writes_enabled = var.operator_ui_writes_enabled }),
+  ]) : file("${path.module}/files/haproxy.cfg")
+
+  lifecycle {
+    precondition {
+      condition     = length(file("${path.module}/files/haproxy.cfg")) + (var.operator_ui_enabled ? length(templatefile("${path.module}/files/haproxy-dashboard.cfg.tftpl", { writes_enabled = var.operator_ui_writes_enabled })) : 0) <= 4096
+      error_message = "HAProxy must fit in the 4096-byte SSM Standard parameter."
+    }
+  }
+  tags = { Name = "jammy-edge-haproxy-cfg", Component = "edge" }
 }
 
 # 입구 wg-aws 개인키: 자리만 만들고 값은 입구가 첫 부팅 때 생성 (교체해도 같은 키, #46)
