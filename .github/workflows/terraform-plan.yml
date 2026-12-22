@@ -73,7 +73,7 @@ jobs:
           TF_VAR_slack_team_id: ${{ secrets.SLACK_TEAM_ID }}
           TF_VAR_slack_channel_id: ${{ secrets.SLACK_CHANNEL_ID }}
         run: |
-          terraform plan -input=false -no-color -out=tfplan
+          terraform plan -input=false -lock-timeout=5m -no-color -out=tfplan
           terraform show -json tfplan | jq -e '
             [ .resource_changes[]?
               | select(.change.actions | index("delete"))
