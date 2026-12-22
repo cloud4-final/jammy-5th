@@ -65,3 +65,10 @@
 5. 인증·읽기 결과 확인 뒤 `operator_ui_public_enabled=true`를 적용한다. CloudFront 기본 HTTPS 주소와 NONE Function URL에서 앱 인증이 필요한지 확인한다. CloudFront의 `Authorization`, `Origin`, query 전달과 cache disabled를 확인한다. 운영자 UI 공개는 Basic Auth 승인 뒤 진행한다. custom DNS는 승인된 경우에만 §6과 같은 절차로 `operator_custom_domain=true`를 적용한다.
 6. 기본 CloudFront 주소를 쓰면 출력 `operator_ui_url`을 `operator_ui_viewer_origin`으로 설정한다. 운영 쓰기 승인 뒤 `operator_ui_writes_enabled=true`를 반영하고 양 edge에서 다시 순차 reload한다. `POST /v1/instructions`가 기존 router에 도달하고 정상 전달 200, 큐 보관 202, 근거가 유효하지 않은 요청 422가 UI에 구분되는지 확인한다. POST 응답 불명 또는 재시도는 원래 지시 ID를 유지한다. 시험 지시 실제 제출은 별도 승인으로 수행한다. CloudWatch에서 Lambda Errors/Duration, 읽기 fallback, snapshot age, 제출 결과 로그를 확인한다.
 7. 쓰기 롤백은 `operator_ui_writes_enabled=false`를 적용하고 양 edge에서 설정을 reload한다. edge 변경 롤백에는 이전 SSM 설정 복구와 순차 reload가 필요하다. 공개 경로를 거두려면 `operator_ui_public_enabled=false`를 적용한다. 기존 거점 UI를 검증한 후 필요 시 AWS UI/S3 snapshot을 끈다.
+
+## 8. 외부 상태 게시
+
+1. 게시자가 AWS에 올리는 전체 tenant 집합을 `portal_tenant_ids`에 반영한다. 목록 변경은 게시자 설정과 함께 검토한다. lease는 DB writer만, heartbeat는 observability hub의 Watchdog만 나타낸다.
+2. `public_status_enabled=true`를 적용한다. `terraform output -raw public_status_url`로 발행된 주소를 조회한다. AWS portal Lambda에는 자동 연결되고 거점 portal은 선택적으로 `portalWeb.publicStatusURL`에 넣는다.
+3. `curl --fail`로 `service.state`, `data.state`, `data.as_of`, `last_checked_at`을 검증한다. 대상 하나가 누락되면 checking이며 모두 있으면 가장 오래된 시각을 기준으로 180초를 초과한 데이터를 stale로 본다. OAC가 `public/status.json`만 읽을 수 있는지와 30초 TTL을 확인한다. Lambda가 멈추면 portal은 3분 뒤 확인 중으로 표시한다.
+4. 롤백 시 거점의 상태 URL을 거둔 뒤 승인된 plan에서 `public_status_enabled=false`로 돌아간다. AWS portal과 거점 portal의 기본 화면이 응답하는지 확인한다.

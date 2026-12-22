@@ -92,17 +92,19 @@ resource "aws_lambda_function" "portal_web" {
 
   environment {
     variables = merge({
-      AWS_LAMBDA_EXEC_WRAPPER      = "/opt/bootstrap"
-      AWS_LWA_PORT                 = "8080"
-      AWS_LWA_READINESS_CHECK_PATH = "/healthz"
-      S3_ENDPOINT                  = "https://s3.ap-northeast-2.amazonaws.com"
-      S3_BUCKET                    = local.portal_bucket_name
-      S3_PREFIX                    = ""
-      PORTAL_PREFIX                = "portal"
-      PORTAL_REPORTS_BUCKET        = aws_s3_bucket.this["files"].id
-      PORTAL_REPORTS_PREFIX        = local.portal_prefix
-      PORTAL_USERS_FILE            = "secretsmanager://jammy/portal-users"
-    }, var.portal_plants_enabled ? { PORTAL_ASSET_SITES_FILE = "secretsmanager://jammy/portal-plants" } : {})
+      AWS_LAMBDA_EXEC_WRAPPER                                  = "/opt/bootstrap"
+      AWS_LWA_PORT                                             = "8080"
+      AWS_LWA_READINESS_CHECK_PATH                             = "/healthz"
+      S3_ENDPOINT                                              = "https://s3.ap-northeast-2.amazonaws.com"
+      S3_BUCKET                                                = local.portal_bucket_name
+      S3_PREFIX                                                = ""
+      PORTAL_PREFIX                                            = "portal"
+      PORTAL_REPORTS_BUCKET                                    = aws_s3_bucket.this["files"].id
+      PORTAL_REPORTS_PREFIX                                    = local.portal_prefix
+      PORTAL_USERS_FILE                                        = "secretsmanager://jammy/portal-users"
+      }, var.portal_plants_enabled ? { PORTAL_ASSET_SITES_FILE = "secretsmanager://jammy/portal-plants" } : {}, var.public_status_enabled ? {
+      PUBLIC_STATUS_URL                                        = "https://${aws_cloudfront_distribution.public_status[0].domain_name}/${local.public_status_key}"
+    } : {})
   }
 
   depends_on = [aws_iam_role_policy.portal_web, terraform_data.portal_web_prerequisites]
