@@ -150,6 +150,30 @@ class DailyArchiveTest(unittest.TestCase):
             self.assertEqual(continued["status"], "waiting_for_seals")
             self.assertEqual({file.name: file.read_bytes() for file in folder.iterdir()}, original)
 
+    def test_malformed_seal_in_one_day_does_not_skip_next_day(self):
+        later = DAY + timedelta(days=1)
+        for field, malformed in (("rows", None), ("watermark", None)):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                client = StoredGarage()
+                client.fake_hour(0)
+                key = next(key for key in client.objects if "_SEALED-" in key)
+                seal = json.loads(client.objects[key])
+                if field == "rows":
+                    del seal[field]
+                else:
+                    seal[field] = malformed
+                client.objects[key] = json.dumps(seal).encode()
+
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(run_days(client, Path(tmp), [DAY, later]), 2)
+                first, second = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual(first["status"], "failed")
+                self.assertEqual(first["day_utc"], str(DAY))
+                self.assertIn(field if field == "rows" else "argument must be str", first["reason"])
+                self.assertEqual(second["status"], "waiting_for_seals")
+                self.assertEqual(second["day_utc"], str(later))
+
     def test_early_copy_and_reviewed_supplement_do_not_hold_unaffected_hours(self):
         client = StoredGarage()
         for hour in range(24):

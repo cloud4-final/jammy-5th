@@ -299,7 +299,7 @@ def run_days(client, root, days):
     for day in days:
         try:
             result = run(client, root, day)
-        except (ValueError, OSError, BotoCoreError, ClientError) as error:
+        except (ValueError, KeyError, TypeError, OSError, BotoCoreError, ClientError) as error:
             failed = True
             result = {"status": "failed", "day_utc": str(day), "reason": str(error)}
         print(json.dumps(result, sort_keys=True), flush=True)
