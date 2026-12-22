@@ -120,3 +120,5 @@
 - 4번 processor가 db-a1에 바로 붙는지 (NetworkPolicy 수정 뒤)
 - 6번 B 마지막 시간 봉인 (순번 범위와 안전 점검 도구 연결 뒤)
 - 건물 정전 순서대로 켜기 (시험 안 함)
+
+B에 AWS 단독 portal-publisher Deployment가 있으면 승격 시 기동하고 A 복귀 시 0으로 줄인다. AWS 선행 조건은 [인수 runbook](../../../docs/aws-ready.md)을 따른다.
