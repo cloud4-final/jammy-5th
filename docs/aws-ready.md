@@ -2,11 +2,28 @@
 
 홍석현이 인증서 갱신부터 AWS 기능 활성화까지 순서대로 실행한다. CA 보유자, 거점 운영자와 AWS 작업 일정을 먼저 맞춘다.
 
+## 0. PR merge 순서
+
+jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나씩 merge한다.
+
+- merge 전에 해당 PR의 base가 `main`인지 확인한다. 앞 PR을 merge하면 head branch가 삭제되고 다음 PR의 base가 `main`으로 바뀐다. base가 `main`이 아니면 merge하지 않는다.
+- **Create a merge commit**을 사용한다. squash merge는 다음 PR에 중복 commit과 충돌을 만든다.
+- merge는 apply를 실행하지 않는다.
+
 ## 1. replayer-b 인증서 갱신
 
 2026-12-29 만료 전에 별도 작업 창에서 수행한다. 같은 CA와 `CN=replayer-b`를 유지하면 `jammy-replayer-b` IAM role이나 Roles Anywhere trust anchor를 변경할 필요가 없다.
 
 1. CA 보유자는 보안 작업 디렉터리에서 새 개인키와 CSR을 만들고, 기존 JAMMY CA로 X.509 v3 클라이언트 인증서를 발급한다. 인증서에 `basicConstraints=critical,CA:FALSE`, `keyUsage=critical,digitalSignature`, `extendedKeyUsage=clientAuth`를 적용한다. 개인키와 CSR을 공유 저장소에 올리지 않는다.
+   ```sh
+   umask 077
+   openssl req -new -newkey rsa:2048 -nodes -keyout tls.key -out tls.csr -subj "/CN=replayer-b"
+   printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' 'extendedKeyUsage=clientAuth' > client.ext
+   openssl x509 -req -in tls.csr -CA <jammy-5th>/infra/aws/files/jammy-ca.crt -CAkey <CA 개인키 경로> \
+     -set_serial "0x$(openssl rand -hex 16)" -days <유효 일수> -sha256 -extfile client.ext -out tls.crt
+   ```
+
+   다른 인증서는 `CN`만 바꿔 같은 명령을 쓴다.
 2. 새 인증서의 CN·만료·chain을 확인한다. 인증서와 개인키에서 추출한 공개키 해시가 같은지도 비교한다.
 
    ```sh
@@ -23,6 +40,23 @@
 
 - AWS 담당자는 `infra/aws`의 기존 S3 backend 접근과 서비스별 조회·생성 권한, 작업에 필요한 `iam:PassRole` 및 edge의 SSM Run Command 권한을 확인한다. SCP 제한과 서울 리전의 Lambda layer 접근을 함께 확인한다.
 - `terraform -chdir=infra/aws init` 후 승인된 운영 비밀 없는 입력을 적용 대상과 공유 state의 CI plan에 같이 공급한다. 인증 파일과 실제 비밀값은 Terraform 입력이나 state에 저장하지 않는다.
+- apply 입력은 `infra/aws/terraform.tfvars`에 저장한다. 이 파일은 gitignore 대상이며 commit하지 않는다. 아래 네 변수는 기본값이 없다. 값은 현재 state에 적용된 값(CI secret `SITE_PUBLIC_CIDRS`, `ALERT_EMAIL`, `SLACK_TEAM_ID`, `SLACK_CHANNEL_ID`)과 같아야 한다. 이후 절의 flag와 입력도 이 파일에 누적한다.
+
+  ```hcl
+  site_public_cidrs = ["<거점 공인 IP>/32"]
+  alert_email       = "<email>"
+  slack_team_id     = "<team id>"
+  slack_channel_id  = "<channel id>"
+  ```
+
+- apply는 저장한 plan으로 실행한다. 이 runbook의 AWS CLI 명령은 서울 리전을 쓴다.
+
+  ```sh
+  export AWS_DEFAULT_REGION=ap-northeast-2
+  terraform -chdir=infra/aws init
+  terraform -chdir=infra/aws plan -out=aws-ready.plan
+  terraform -chdir=infra/aws apply aws-ready.plan
+  ```
 - PR의 plan과 실제 작업 창의 plan에서 교체·삭제를 확인한다. 기능이 이미 활성화된 state라면 기본값으로 되돌아간 plan을 승인하지 않는다. `terraform apply`와 거점 반영은 각각 권한이 있는 운영자가 수행한다.
 
 ## 3. 비용 경보와 files 보존
@@ -43,6 +77,11 @@
 1. B 게시자 선행 조건은 §6을 따른다. B의 AWS 단독 Deployment를 평시 0으로 둔다. 승격 때 `b2-promote.sh`가 해당 Deployment가 있으면 1로 올린다. 게시자가 준비되지 않아도 DB 승격과 지시 경로 확인은 이어진다. A 복귀 때 `a-failback.sh switchover`가 B 게시자를 명시적으로 0으로 내린 뒤 Pod가 없어졌는지 확인한다. `flux-resume` 전에도 0 상태를 확인한다.
 2. repo3 `s3://jammy-hybrid-backup-2026/pgbackrest/jammy/`의 복원 크기, 서울 리전 Spot 서비스 연결 역할과 가용량, SSM `/jammy/pgbackrest/cipher-pass` 존재를 확인한다. 사용자 관리 KMS 키로 암호화했으면 해당 ARN과 key policy를 준비한다. 암호 값은 작업 기록에 출력하지 않는다.
 3. `restore_test_enabled=true` 및 충분한 `restore_test_volume_gib`로 인프라만 반영한다. `restore_test_schedule_enabled=false`를 유지한다. `terraform output -json restore_test_launch_template`의 ID와 숫자 version으로 같은 AWS 계정에서 격리 EC2를 1회 실행한다. Scheduler 인증과 Spot 실행을 별도로 검증하려면 같은 schedule group·role·고정 version을 사용하는 일회성 Scheduler를 만든다.
+   ```sh
+   read -r LT_ID LT_VERSION < <(terraform -chdir=infra/aws output -json restore_test_launch_template | jq -r '"\(.id) \(.version)"')
+   aws ec2 run-instances --region ap-northeast-2 --count 1 \
+     --launch-template "LaunchTemplateId=$LT_ID,Version=$LT_VERSION"
+   ```
 4. CloudWatch Logs `/jammy/jammy-repo3-restore-test`에서 `stage=complete exit=0`과 복원 데이터 lag, Slack의 결과 카드, EC2 terminated 상태와 EBS 삭제를 확인한다. Scheduler의 `TargetErrorCount`는 Spot 용량 부족 등 시작 전 실패를 경보한다. 부팅이 완료되지 않은 실행은 EC2 콘솔 로그와 watchdog 기록으로 확인한다. OS 종료 타이머는 60분이며 watchdog이 5분 주기로 초과 인스턴스를 종료한다. 월별 로그·알림의 누락은 운영자가 대조한다.
 5. 일회 검증 뒤에만 `restore_test_schedule_enabled=true`를 적용한다. 매월 1일 03:00 KST 실행이다. 롤백은 우선 schedule을 끄고 시험 인스턴스와 디스크 종료를 확인한 뒤 필요한 경우 `restore_test_enabled=false`를 적용한다. 로그 보존이 필요하면 제거 전 내보낸다.
 
