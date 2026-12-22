@@ -15,3 +15,13 @@
 - `verify_b1`, `record_plan`, `record_receipt`: 같은 봉인과 입력 범위를 B1에서 대조하고 S3에 plan·receipt만 조건부로 보존한다.
 
 진행 상태는 복구 ID별 파일 잠금과 원자적 교체를 사용한다. 중단 시 같은 승인으로 재개할 수 있다. 이전 요청이 모호하고 저장한 범위를 전부 검증하지 못하면 다시 보내지 않는다. S3 조건부 기록과 Job 환경 연결, 팀 환경의 전체 실행은 별도 운영 연동 검증이 필요하다.
+
+## 운영 읽기 연동
+
+`recovery_driver.py`는 A의 lease·ingest·DB 역할, B의 AWS 봉인과 Parquet, A processor 처리 기록을 읽는다. 승인 계획을 포함한 JSON을 표준 입력으로 받아 한 건의 JSON 응답을 반환한다. AWS는 합의된 런타임 자격 증명으로 접근하고, 읽기 오류가 나면 미봉인으로 처리하지 않는다.
+
+- `a_ready`는 `JAMMY_RECOVERY_KUBECTL_A`에 지정한 승인된 Site A `kubectl` 명령 배열과 `JAMMY_RECOVERY_A_DSN`의 읽기 계정 연결 파일을 사용한다. 파일은 소유자만 읽을 수 있어야 한다. DynamoDB lease를 강한 일관성으로 앞뒤에서 확인한다.
+- `b_archive`는 `{"plan": {...}}`을 표준 입력으로 받는다. Airflow 실행 환경에서는 기존 AWS 인증을 재사용한다. 봉인, 모든 Parquet 해시와 대상 시간, 고유 이벤트 ID 대조를 마친 뒤에만 `not_needed_b_sealed`를 반환한다.
+- `dedupe_ok`는 승인 계획에 있는 배치만 사용해 A DB의 processor 처리 시각을 읽는다. `recovery_apply.py`가 처리 기록의 완전성과 22시간 한도를 검사한다.
+
+쓰기 연동은 별도 단계다. A Garage·KV·분 집계의 대조, 재주입 Job, 최초 또는 보충 봉인, B1 읽기 확인, S3 기록 중 하나라도 실제 운영 연결이 준비되지 않으면 `apply`가 중단된다.
