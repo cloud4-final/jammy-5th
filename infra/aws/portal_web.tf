@@ -8,6 +8,16 @@ variable "portal_custom_domain" {
   default = false
 }
 
+variable "portal_web_reserved_concurrency" {
+  type    = number
+  default = -1
+
+  validation {
+    condition     = var.portal_web_reserved_concurrency >= -1
+    error_message = "portal_web_reserved_concurrency must be -1 (unreserved) or a non-negative number."
+  }
+}
+
 locals {
   portal_web_name   = "jammy-portal-web"
   web_adapter_arm64 = "arn:aws:lambda:ap-northeast-2:753240598075:layer:LambdaAdapterLayerArm64:30"
@@ -90,10 +100,13 @@ resource "aws_lambda_function" "portal_web" {
   memory_size      = 256
   timeout          = 20
 
+  reserved_concurrent_executions = var.portal_web_reserved_concurrency
+
   environment {
     variables = merge({
       AWS_LAMBDA_EXEC_WRAPPER      = "/opt/bootstrap"
       AWS_LWA_PORT                 = "8080"
+      AWS_LWA_ENABLE_COMPRESSION   = "true"
       AWS_LWA_READINESS_CHECK_PATH = "/healthz"
       S3_ENDPOINT                  = "https://s3.ap-northeast-2.amazonaws.com"
       S3_BUCKET                    = local.portal_bucket_name

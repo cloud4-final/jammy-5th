@@ -126,6 +126,8 @@ jammy-5th PR을 #219, #220, #221, #222, #223, #224, #225, #226 순서로 하나�
    선행 PR은 게시와 portal reader의 [jammy-application #138](https://github.com/cloud4-final/jammy-application/pull/138), chart와 site values의 [jammy-k8s #143](https://github.com/cloud4-final/jammy-k8s/pull/143)이다. §5의 B 게시자도 같은 두 PR이 필요하다.
 
    `infra/aws/build/`는 gitignore 대상이다. `portal_web_enabled` 또는 `operator_ui_enabled`를 켠 뒤에는 새 clone이나 다른 PC의 모든 `plan`/`apply` 전에 기록한 digest로 `fetch_lambda.sh`를 다시 실행한다.
+
+   `portal_web_reserved_concurrency`의 기본값 `-1`은 예약하지 않는다. 권장값은 `100`이다. 예약값은 이 Lambda의 동시 실행 상한이기도 하며 초과 요청은 429다. 설정 전 `aws lambda get-account-settings --query AccountLimit`를 확인한다. `UnreservedConcurrentExecutions`에서 새로 예약할 합계를 뺀 값이 100 이상이어야 하며 부족하면 Service Quotas에서 상향한다.
 5. foundation, 비밀 입력 및 AWS 게시가 확인되면 `portal_web_enabled=true`를 적용한다. CloudFront 기본 주소, 직접 접근 가능한 NONE Function URL의 앱 인증, `/healthz`, tenant 격리, history와 report 최신 파일을 검증한다. 실제 IAM에서 없는 객체의 403/404도 확인한다. custom DNS는 별도 작업에서 Route53 NS 세트와 위임, us-east-1 ACM CNAME과 발급을 확인한 다음 `portal_custom_domain=true`로 연다.
 6. 공유 state의 CI에 비밀 없는 JSON repository variable `AWS_READY_PLAN_TFVARS`와 대상별 SHA/digest를 담은 `AWS_READY_LAMBDA_IMAGES`(예제 `{"portal-web":{"commit":"<sha>","digest":"sha256:<digest>"}}`)를 같은 값으로 설정한다. CI 토큰에 GHCR package Read access를 부여한다. clean CI의 기본 off plan 및 운영 입력의 active plan을 각각 확인한다. 제거·교체 대상이 있는 plan은 작업자가 검토한다.
 7. UI 롤백은 기존 거점 포털로 되돌리고 승인된 작업 창에서 custom DNS 또는 `portal_web_enabled`를 끈다. publisher 롤백은 SOPS에서 AWS 게시를 끄며 기존 A Garage 게시를 확인한다. 저장된 객체의 보존이 필요하면 foundation을 유지한다.
