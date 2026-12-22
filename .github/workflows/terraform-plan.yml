@@ -24,6 +24,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: AWS unit tests
+        run: python3 -m unittest discover -s tests
+
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
@@ -34,6 +37,17 @@ jobs:
           terraform_version: "1.17.0"
           terraform_wrapper: false
 
+      - name: Prepare AWS-ready inputs
+        env:
+          PLAN_INPUTS: ${{ vars.AWS_READY_PLAN_TFVARS }}
+        run: |
+          plan_inputs="$PLAN_INPUTS"
+          if [[ -z "$plan_inputs" ]]; then
+            plan_inputs='{}'
+          fi
+          printf '%s\n' "$plan_inputs" > aws-ready.auto.tfvars.json
+          jq -e 'type == "object"' aws-ready.auto.tfvars.json >/dev/null
+
       - run: terraform init -input=false
 
       - name: plan
@@ -43,7 +57,15 @@ jobs:
           TF_VAR_slack_team_id: ${{ secrets.SLACK_TEAM_ID }}
           TF_VAR_slack_channel_id: ${{ secrets.SLACK_CHANNEL_ID }}
         run: |
-          terraform plan -input=false -no-color -out=tfplan
+          terraform plan -input=false -lock-timeout=5m -no-color -out=tfplan
+          terraform show -json tfplan | jq -e '
+            [ .resource_changes[]?
+              | select(.change.actions | index("delete"))
+              | select(.address | test("^([a-z0-9_]+\\.(monthly|files_downloaded|files|portal|portal_history|portal_web|portal_publisher|portal_relay|portal_origin|portal_viewer|portal_origin_tls|site_stop|public_status|restore_test|restore_scheduler|restore_watchdog)(\\[|$))"))
+            ] | length == 0' >/dev/null || {
+              echo 'AWS-ready resource removal or replacement requires explicit review. Verify AWS_READY_PLAN_TFVARS.' >&2
+              exit 1
+            }
           {
             echo '### terraform plan'
             echo '```'

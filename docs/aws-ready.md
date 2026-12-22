@@ -17,6 +17,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
 3. `portal_foundation_enabled` 적용, secret 값 입력, A 거점 게시 확인.
 4. app image digest를 기록하고 `portal_web_enabled` 적용. origin 인증서, `portal.jammy.cloud`, SSE를 확인한다.
 5. 부하 시험 뒤 `public_status_enabled` 적용.
+6. live 게시 확인 뒤 `site_stop_alarm_enabled` 적용(§8).
 
 ### 홍석현 수동 입력
 
@@ -25,6 +26,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
 | `site_public_cidrs`, `alert_email`, `slack_team_id`, `slack_channel_id` | `infra/aws/terraform.tfvars` |
 | 기능 flag, `portal_tenant_ids`, `portal_web_image` | `infra/aws/terraform.tfvars` |
 | `jammy/portal-users`, 선택 `jammy/portal-plants` 값 | `aws secretsmanager put-secret-value` |
+| SNS 구독 확인(`jammy-alerts`, `us-east-1` healthz topic) | 수신 메일 |
 
 ### rollback
 
@@ -108,3 +110,64 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
    ```
 4. CloudWatch Logs `/jammy/jammy-repo3-restore-test`에서 `stage=complete exit=0`과 복원 데이터 lag, Slack의 결과 카드, EC2 terminated 상태와 EBS 삭제를 확인한다. Scheduler의 `TargetErrorCount`는 Spot 용량 부족 등 시작 전 실패를 경보한다. 부팅이 완료되지 않은 실행은 EC2 콘솔 로그와 watchdog 기록으로 확인한다. OS 종료 타이머는 60분이며 watchdog이 5분 주기로 초과 인스턴스를 종료한다. 월별 로그·알림의 누락은 운영자가 대조한다.
 5. 일회 검증 뒤에만 `restore_test_schedule_enabled=true`를 적용한다. 매월 1일 03:00 KST 실행이다. 롤백은 우선 schedule을 끄고 시험 인스턴스와 디스크 종료를 확인한 뒤 필요한 경우 `restore_test_enabled=false`를 적용한다. 로그 보존이 필요하면 제거 전 내보낸다.
+
+## 6. 사업자 포털 foundation, 게시, relay
+
+1. 운영 tenant ID를 `portal_tenant_ids`에 기록하고 `portal_foundation_enabled=true`를 적용한다. `portal/<tenant>/1m/`만 7일 뒤 만료되고 `latest.json`은 유지된다. `portal_publisher_role_arns`, `portal_publisher_profile_arn`과 trust anchor ARN을 거점 담당자에게 전달한다.
+   ```hcl
+   portal_tenant_ids         = ["<tenant_id>"]
+   portal_foundation_enabled = true
+   ```
+2. CA 보유자는 §1과 같은 방식으로 A/B 게시자 인증서를 발급한다. 클러스터 담당자는 A/B Secret과 SOPS values에 ARN, Roles Anywhere profile, 새 image digest를 반영하고 `PORTAL_LIVE_INTERVAL_SECONDS: "5"`를 켠다. `portal/_live/now.json.gz`의 `LastModified`가 5초 간격으로 갱신되는지 확인한다. B AWS 단독 모드는 평시 replicas 0을 유지한다.
+3. `jammy/portal-users`에 운영 계정과 tenant 매핑을 넣는다. 설비 매핑을 쓸 때만 `portal_plants_enabled=true`로 이름을 만든 뒤 `jammy/portal-plants`를 넣는다. username에는 `:`를 쓸 수 없고 좌표는 위도 33.0~38.7, 경도 125.6~129.8 안이어야 한다.
+
+   ```sh
+   # portal-users.json  {"<user>":{"password":"<pw>","tenant":"<tenant_id>"}}
+   # portal-plants.json {"<asset_id>":{"name":"<name>","lat":<lat>,"lon":<lon>}}
+   aws secretsmanager put-secret-value --secret-id jammy/portal-users --secret-string file://portal-users.json
+   aws secretsmanager put-secret-value --secret-id jammy/portal-plants --secret-string file://portal-plants.json
+   ```
+4. 선행 app PR(publisher live 게시, portal-web `/events`·`/now`)이 `main`에 merge되고 image가 발행된 뒤 digest를 기록한다. `docker buildx imagetools inspect ghcr.io/cloud4-final/jammy-application/portal-web:<tag>`의 최상위 `Digest`를 쓴다(multi-arch index, relay는 arm64를 pull한다).
+   ```hcl
+   portal_web_image   = "ghcr.io/cloud4-final/jammy-application/portal-web@sha256:<digest>"
+   portal_web_enabled = true
+   ```
+5. 적용 전 확인: `jammy.cloud` NS 위임, `portal.jammy.cloud`·`portal-origin.jammy.cloud` 미사용, `jammy-alerts` 구독. 첫 적용 때 `us-east-1`의 `jammy-portal-relay-healthz` SNS 구독 확인 메일을 수락한다.
+6. 검증:
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' https://portal.jammy.cloud/healthz          # 200
+   curl -sS -o /dev/null -w '%{http_code}\n' https://portal.jammy.cloud/                 # 401
+   curl -sS -u <user> -N --max-time 20 https://portal.jammy.cloud/events                  # live event 수신
+   curl -sS -m 5 https://portal-origin.jammy.cloud/healthz                               # timeout (CloudFront만 허용)
+   ```
+   브라우저(Safari 포함)에서 로그인, tenant 분리, 5초 갱신, history, report를 확인한다. origin 확인은 SSM Session Manager에서 `journalctl -u cloud-final`, `certbot certificates`, `systemctl list-timers certbot.timer relay-health.timer`로 한다.
+7. image 배포와 rollback: `portal_web_image`를 바꿔 적용한 뒤 tag 대상으로 `relay-apply`를 실행한다. rollback은 이전 digest로 같은 절차를 쓴다.
+   ```sh
+   aws ssm send-command --region ap-northeast-2 --document-name AWS-RunShellScript \
+     --targets Key=tag:Role,Values=portal-relay --max-concurrency 1 --max-errors 0 \
+     --parameters 'commands=["sudo /usr/local/bin/relay-apply"]'
+   ```
+8. 자동 교체: relay는 `min=max=1` Auto Scaling group이다. EC2 상태 검사 실패, 또는 `/healthz`가 30초 간격으로 4회 연속 실패하면 교체한다(기동 후 10분은 유예). 새 instance는 EIP를 다시 연결하고 `jammy/portal-origin-tls-<zone>`의 인증서를 재사용하므로 Let's Encrypt 재발급이 없다. 적용 뒤 1회 교체를 시험한다.
+   ```sh
+   aws autoscaling terminate-instance-in-auto-scaling-group --region ap-northeast-2 \
+     --instance-id <relay instance id> --no-should-decrement-desired-capacity
+   ```
+   수 분 뒤 `/healthz` 200과 `journalctl -u cloud-final`에 새 인증서 발급이 없는지 확인한다. `portal_web_image` 오류처럼 교체로 고쳐지지 않는 원인이면 교체가 반복되므로 이전 digest로 되돌린다.
+9. `relay_count=2`는 AZ c에 두 번째 Auto Scaling group, EIP, `portal-origin-c.jammy.cloud`를 만들고 CloudFront origin group으로 대기시킨다. 사용 전 한 대를 종료해 failover를 확인한다. AMI, instance type, user-data 변경 apply는 instance를 교체하며 2대도 동시에 교체되어 수 분 끊길 수 있다. 작업 창에서 적용한다.
+10. 부하 시험: 시험 key를 쓰는 별도 조건에서 SSE 1,000 연결 30분과 교체 1회를 확인하고 polling 1,000 연결을 짧게 확인한다. 화면이 polling으로 오래 남으면 CloudFront 요청 비용이 월 약 $200까지 늘 수 있으므로 CloudFront 요청 수를 확인한다.
+11. rollback: `portal_web_enabled=false`를 적용한다. 거점 동작은 영향이 없다. plan에 삭제가 있으므로 `terraform-plan` CI의 삭제 감지가 실패하는 것이 정상이다. `portal_foundation_enabled`와 `portal_plants_enabled`는 끄지 않는다. 끄면 secret이 30일 삭제 예약되어 다시 켤 때 apply가 실패한다. 복구는 `aws secretsmanager restore-secret` 뒤 `terraform import 'aws_secretsmanager_secret.portal_web["portal-users"]' <ARN>`이다.
+
+## 7. 외부 상태 게시
+
+1. 게시자가 AWS에 올리는 전체 tenant 집합을 `portal_tenant_ids`에 반영한다. lease는 DB writer만, heartbeat는 observability hub의 Watchdog만 나타낸다.
+2. apply 전 `aws lambda get-account-settings --query AccountLimit`로 동시 실행 한도를 확인한다(`reserved_concurrent_executions = 1`). `public_status_enabled=true`를 적용한다. relay에 `PORTAL_PUBLIC_STATUS_KEY`가 추가되어 instance가 교체된다.
+3. `public/status.json`의 `service.state`, `data.state`, `data.as_of`, `last_checked_at`을 확인한다. 180초를 넘은 데이터는 stale이고 Lambda가 멈추면 portal은 3분 뒤 확인 중으로 표시한다. 거점 portal에 표시할 공개 URL은 제공하지 않는다.
+4. rollback은 `public_status_enabled=false`를 적용한다.
+
+## 8. 거점 정지 알람
+
+1. §6.2의 live 게시가 5초 간격으로 동작하는 것을 먼저 확인한다. 게시가 꺼진 상태에서 켜면 오경보가 난다.
+2. `jammy-alerts` SNS 이메일 구독 확인을 수락한 상태인지 확인하고 `site_stop_alarm_enabled=true`를 적용한다. 1분마다 `portal/_live/now.json.gz`의 `LastModified`를 보고 60초를 넘거나 객체가 없으면 `jammy-site-stop`이 ALARM이 된다. 복구되면 OK 알림이 온다. 감지까지 약 2~3분이다.
+3. 거점 게시를 의도적으로 멈추는 작업 전에는 flag를 끄거나 `aws cloudwatch disable-alarm-actions --alarm-names jammy-site-stop`을 쓰고 작업 뒤 `enable-alarm-actions`로 되돌린다.
+4. 확인은 게시자를 잠시 멈춰 ALARM과 복구 OK를 받는 것으로 한다(거점 담당자 승인 필요).
+
