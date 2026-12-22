@@ -23,8 +23,12 @@ variable "b1_ops_prefix" {
 variable "b1_b_archive_hours" {
   description = "B1 Airflow가 AWS에서 읽을 B 태양광 원본의 UTC 시간 목록 (YYYY-MM-DDTHH)."
   type        = set(string)
-  default     = ["2026-12-19T03"] # B 사본 첫 시험, 동결 예외 (#207)
-  nullable    = false
+  default = [
+    "2026-12-19T03", # B 사본 첫 시험, 동결 예외 (#207)
+    "2026-12-22T04", # 합동시험 (#230)
+    "2026-12-22T05", # 합동시험 (#230)
+  ]
+  nullable = false
 
   validation {
     condition = alltrue([
