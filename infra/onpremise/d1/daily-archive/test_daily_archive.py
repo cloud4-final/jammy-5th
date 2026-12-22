@@ -1,20 +1,22 @@
 """Verify D1 checkpoints with a small day and the saved Garage correction."""
 
+from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import pyarrow as pa
 from pyarrow import parquet
 
 from check_daily_input import inspect
-from daily_archive import run, scheduled_days
+from daily_archive import run, run_days, scheduled_days
 
 
 DAY = date(2026, 12, 16)
@@ -110,6 +112,43 @@ class DailyArchiveTest(unittest.TestCase):
                          [date(2026, 12, day) for day in (22, 21, 20)])
         self.assertEqual(scheduled_days(yesterday, yesterday), [yesterday])
         self.assertEqual(scheduled_days(date(2026, 12, 23), yesterday), [])
+
+    def test_published_files_survive_early_conflict_and_other_days_continue(self):
+        client = StoredGarage()
+        for hour in range(24):
+            client.fake_hour(hour)
+        later = DAY + timedelta(days=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run(client, root, DAY)
+            folder = root / str(DAY)
+            original = {file.name: file.read_bytes() for file in folder.iterdir()}
+            for hour in (1, 2):
+                start = datetime.combine(DAY, datetime.min.time(), timezone.utc) + timedelta(hours=hour)
+                prefix = f"jammy-a/raw/profile=solar/dt={DAY}/hour={hour:02}/"
+                row = parquet.read_table(BytesIO(client.objects[prefix + "jammy-platform-ingest-a1-fixture.parquet"])).to_pylist()[0]
+                if hour == 2:
+                    row["primary_value"] = 9.0
+                buffer = pa.BufferOutputStream()
+                parquet.write_table(pa.Table.from_pylist([row]), buffer)
+                data = buffer.getvalue().to_pybytes()
+                owner = "jammy-platform-ingest-a1-early"
+                key = prefix + owner + ".parquet"
+                client.objects[key] = data
+                client.objects[key.removesuffix(".parquet") + ".manifest.json"] = json.dumps(
+                    {"rows": 1, "sha256": sha256(data).hexdigest()}).encode()
+                client.objects[prefix + "_SEALED-" + owner + ".json"] = json.dumps(
+                    {"sealed_at": start.isoformat(), "watermark": start.isoformat(), "rows": 1, "files": [key]}).encode()
+
+            output = StringIO()
+            with patch("daily_archive.run", wraps=run) as archive, redirect_stdout(output):
+                self.assertEqual(run_days(client, root, [DAY, later]), 2)
+            self.assertEqual([call.args[2] for call in archive.call_args_list], [DAY, later])
+            failed, continued = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual(failed["status"], "failed")
+            self.assertIn("02 UTC: an early event conflicts", failed["reason"])
+            self.assertEqual(continued["status"], "waiting_for_seals")
+            self.assertEqual({file.name: file.read_bytes() for file in folder.iterdir()}, original)
 
     def test_early_copy_and_reviewed_supplement_do_not_hold_unaffected_hours(self):
         client = StoredGarage()

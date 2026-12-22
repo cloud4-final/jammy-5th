@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import tempfile
 
+from botocore.exceptions import BotoCoreError, ClientError
 import pyarrow as pa
 from pyarrow import parquet
 
@@ -25,6 +26,10 @@ WORKERS = 2
 
 class MissingSeal(ValueError):
     """An archive hour does not have both ordinary lane seals yet."""
+
+
+class HourConflict(ValueError):
+    """An hour conflicts with the verified archive."""
 
 
 class EarlySeal(ValueError):
@@ -121,7 +126,7 @@ def verified_snapshot(folder, receipt):
 
 def approved_early_rows(normal, early_rows, contract, observed_seals):
     if any(normal[key] != early_rows[key] for key in normal.keys() & early_rows.keys()):
-        raise ValueError("an early event conflicts with the normal seal")
+        raise HourConflict("an early event conflicts with the normal seal")
     added_ids = sorted(early_rows.keys() - normal.keys())
     if not added_ids:
         return {"rule": "identical_early_copy", "added_rows": 0}
@@ -199,6 +204,39 @@ def run(client, root, day):
         if plan["day_utc"] != str(day):
             raise ValueError("reviewed early seal plan has a different UTC day")
         contracts = plan["hours"]
+    manifest = folder / "daily.json"
+    if not manifest.exists():
+        return collect_day(client, folder, day, midnight, contracts)
+
+    # Existing readers may keep using the published manifest while a revision is built.
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".candidate-") as candidate:
+        staging = Path(candidate)
+        for archived in folder.iterdir():
+            if archived.is_file() and archived.suffix in {".json", ".parquet"}:
+                os.link(archived, staging / archived.name)
+
+        result = collect_day(client, staging, day, midnight, contracts)
+        if result["status"] != "published":
+            return result
+
+        def publication_order(path):
+            if path.name == "daily.json":
+                return 2
+            return int(path.name.startswith("hour-"))
+
+        for entry in sorted(staging.iterdir(), key=publication_order):
+            destination = folder / entry.name
+            if not destination.exists() or not entry.samefile(destination):
+                entry.replace(destination)
+        directory = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return result
+
+
+def collect_day(client, folder, day, midnight, contracts):
     sources, missing, held = [], [], []
     for hour in range(24):
         start = midnight + timedelta(hours=hour)
@@ -218,6 +256,8 @@ def run(client, root, day):
         for start, source in sources:
             try:
                 receipt, count = commit_hour(client, pool, folder, start, source, contracts.get(start.strftime("%H")))
+            except HourConflict as error:
+                raise HourConflict(f"{start:%H} UTC: {error}") from error
             except EarlySeal:
                 held.append(start.hour)
                 continue
@@ -254,6 +294,18 @@ def scheduled_days(first_day, yesterday):
             if yesterday - timedelta(days=delta) >= first_day]
 
 
+def run_days(client, root, days):
+    failed = False
+    for day in days:
+        try:
+            result = run(client, root, day)
+        except (ValueError, OSError, BotoCoreError, ClientError) as error:
+            failed = True
+            result = {"status": "failed", "day_utc": str(day), "reason": str(error)}
+        print(json.dumps(result, sort_keys=True), flush=True)
+    return 2 if failed else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("state", type=Path)
@@ -269,10 +321,8 @@ def main():
         if not days or days[0] > yesterday:
             print(json.dumps({"status": "waiting_for_closed_utc_day", "day_utc": str(args.day or args.start_day)}))
             return
-        client = connect()
-        for day in days:
-            print(json.dumps(run(client, args.state, day), sort_keys=True), flush=True)
+        return run_days(connect(), args.state, days)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
