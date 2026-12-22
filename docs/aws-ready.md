@@ -86,7 +86,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
 ## 3. 비용 경보와 files 보존
 
 1. 수신자에게 `jammy-alerts` SNS 이메일 구독 확인을 받고, AWS Budget 메일도 실제로 받는지 확인한다. 비용 경보를 열 때 `aws_cost_guard_enabled=true`를 적용한다. 기본 한도는 월 USD 138, bucket 다운로드 50 GiB/일이다. `BytesDownloaded`는 청구 egress와 별개이고, 유료 S3 request metric을 사용하며 지표가 누락되면 이 알람은 정상으로 처리된다. 하루 단위 집계의 평가 지연을 감안한다.
-2. #218 담당자와 `portal-reports/settlement/` 및 원본의 복구 창을 확인한 뒤 `files_lifecycle_enabled=true`를 적용한다. `get-bucket-lifecycle-configuration`에서 기존 버전 포함 noncurrent 1일, 미완료 멀티파트 7일, delete marker 정리, `jammy-meter/`의 128 KiB 이상 객체 30일 전환, `jammy-meter/jammy-a/raw/`의 180일 만료를 확인한다. `raw-late/`, `sealed/`, `jammy-meter/jammy-b/`의 B1 시험 객체는 만료 대상이 아니다. A 원본 사본은 S3 Deep Archive에 저장하므로 B1이 직접 읽을 수 없고 복원 요청이 필요하다. 전환량은 실제 객체 크기 분포로 산정한다.
+2. #218 담당자와 `portal-reports/settlement/` 및 원본의 복구 창을 확인한 뒤 `files_lifecycle_enabled=true`를 적용한다. `get-bucket-lifecycle-configuration`에서 `jammy-meter/`의 noncurrent 1일과 delete marker 정리(`portal-reports/`의 이전 버전은 보존), bucket 전체의 미완료 멀티파트 7일, `jammy-meter/`의 128 KiB 이상 객체 30일 전환, `jammy-meter/jammy-a/raw/`의 180일 만료를 확인한다. `raw-late/`, `sealed/`, `jammy-meter/jammy-b/`의 B1 시험 객체는 만료 대상이 아니다. A 원본 사본은 S3 Deep Archive에 저장하므로 B1이 직접 읽을 수 없고 복원 요청이 필요하다. 전환량은 실제 객체 크기 분포로 산정한다.
 3. 롤백은 해당 flag를 끄고 승인된 plan을 적용한다. 이미 만료된 버전은 복구할 수 없으며, 이미 전환된 객체의 클래스는 자동 복구되지 않는다.
 
 `monthly_budget_usd`는 portal만이 아니라 AWS 계정 전체 비용의 월 한도다. 기본 138(약 20만원)은 기존 약 47, 원본 사본 약 68(평균 2 MB/s, 범위 1~4), 사업자 포털 약 20의 합이며 모두 **추정**이다. 실제 Cost Explorer 값을 확인해 조정한다.
