@@ -86,6 +86,23 @@ def plan(args):
     return content
 
 
+def check_live(value, digest, epoch, driver):
+    result = value["result"]
+    request = {"plan": value, "plan_sha256": digest, "a_lease_epoch": epoch, "driver_sha256": driver.identity}
+    b_archive = driver.call("b_archive", request)
+    if b_archive.get("status") == "not_needed_b_sealed":
+        return b_archive
+    if result["status"] == "not_needed_b_sealed" or b_archive.get("status") != "verified_incomplete":
+        raise ValueError("B archive proof was not confirmed.")
+    ready = driver.call("a_ready", request)
+    if (ready.get("holder"), ready.get("lease_epoch"), ready.get("ingest_ready"), ready.get("db_writable")) != (
+            "A", epoch, True, True
+    ):
+        raise ValueError("A lease, ingest or primary database does not match the recovery plan.")
+    return {"status": "live_read_verified", "b_archive": b_archive["status"],
+            "runtime": driver.call("write_ready", request)["status"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir', type=Path, default=Path.home() / 'jammy-recovery')
@@ -95,6 +112,7 @@ def main():
         sub.add_argument('recovery_id')
         if command == 'check':
             sub.add_argument('--epoch', required=True, type=int)
+            sub.add_argument('--driver', type=Path)
         if command == 'apply':
             sub.add_argument('--stage', choices=('first', 'rest'), required=True)
             sub.add_argument('--approve', required=True)
@@ -134,10 +152,12 @@ def main():
             result = {**result, 'status': state.get('status', result['status'])}
         if args.command == 'check' and result.get('a_lease_epoch') not in (None, args.epoch):
             raise ValueError('A lease epoch changed. Verify fresh evidence and use a new recovery ID.')
-        print(json.dumps({'recovery_id': args.recovery_id, 'plan_sha256': digest,
-                          'status': result['status'], 'source_batches': result.get('source_batches'),
-                          'source_events': result.get('source_events', result.get('rows')), 'production_writes': 0},
-                         ensure_ascii=False, sort_keys=True))
+        response = {'recovery_id': args.recovery_id, 'plan_sha256': digest, 'status': result['status'],
+                    'source_batches': result.get('source_batches'),
+                    'source_events': result.get('source_events', result.get('rows')), 'production_writes': 0}
+        if args.command == 'check' and args.driver and not result['status'].startswith(('blocked_', 'review_')):
+            response['live'] = check_live(value, digest, args.epoch, Driver(args.driver))
+        print(json.dumps(response, ensure_ascii=False, sort_keys=True))
         return 2 if result['status'].startswith(('blocked_', 'review_')) else 0
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(2, f'{error}\n')

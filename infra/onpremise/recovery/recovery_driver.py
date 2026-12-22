@@ -180,17 +180,46 @@ def dedupe(request):
     return {"consumer": "processor", "processed_at": {key: stamp.isoformat() for key, stamp in rows}}
 
 
+def kube_command(variable):
+    command = json.loads(os.environ[variable])
+    if not isinstance(command, list) or not command or not all(isinstance(v, str) and v for v in command):
+        raise ValueError("Set the approved kubectl command")
+    return command
+
+
+def b1_read(kube, module, operation, request):
+    source = Path(__file__).with_name(module).read_text()
+    command = [*kube, "-n", "airflow-test", "exec", "-i", "airflow-b1-scheduler-0",
+               "-c", "scheduler", "--", "python", "-c", source, *operation]
+    result = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, check=True, timeout=150)
+    return json.loads(result.stdout)
+
+
+def read_b1_proof(request):
+    from recovery_storage import private_file
+    from recovery_write import approved_plan
+
+    plan = approved_plan(request)
+    markers = json.loads(private_file("JAMMY_RECOVERY_A_MARKERS"))
+    checksum = sha256(json.dumps(markers, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if checksum != request["seal_sha256"]:
+        raise ValueError("B1 readback must use the verified recovery marker hashes")
+    evidence = {"plan": plan, "marker_hashes": markers,
+                "source_inventory": private_file("JAMMY_RECOVERY_RAW_INVENTORY").decode()}
+    return b1_read(kube_command("JAMMY_RECOVERY_KUBECTL_B"), "recovery_b1.py", [], evidence)
+
+
 def main(argv):
     operation = argv[0]
     request = json.load(sys.stdin)
     if operation == "a_ready":
         import boto3
 
-        kubectl = json.loads(os.environ["JAMMY_RECOVERY_KUBECTL_A"])
-        if not isinstance(kubectl, list) or not kubectl or not all(isinstance(v, str) and v for v in kubectl):
-            raise ValueError("Set the approved Site A kubectl command")
+        kubectl = kube_command("JAMMY_RECOVERY_KUBECTL_A")
         table = boto3.resource("dynamodb", region_name=REGION).Table("jammy-lease")
         reply = a_ready(table, kubectl)
+    elif operation == "b_archive" and "JAMMY_RECOVERY_KUBECTL_B" in os.environ:
+        reply = b1_read(kube_command("JAMMY_RECOVERY_KUBECTL_B"), "recovery_driver.py", ["b_archive"], request)
     elif operation == "b_archive":
         from pyarrow.parquet import read_table
         try:
@@ -203,8 +232,16 @@ def main(argv):
             client = aws_s3_client()
         reply = archived_b(client, request, lambda blob: read_table(
             BytesIO(blob), columns=["event_id", "event_time", "ingest_id"]).to_pylist())
+    elif operation == "verify_b1":
+        reply = read_b1_proof(request)
+    elif operation == "write_ready":
+        reply = {"status": "blocked", "reason": "A seal publication and B1 write-flow wiring are not active"}
     elif operation == "dedupe_ok":
         reply = dedupe(request)
+    elif operation == "storage":
+        from recovery_storage import read_storage
+
+        reply = read_storage(request, open_a_db)
     else:
         raise ValueError(f"{operation}: the approved production backend is not connected")
     print(json.dumps(reply, sort_keys=True))

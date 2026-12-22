@@ -25,6 +25,7 @@ class FakeDriver:
         self.dedupe_age = 0
         self.missing_dedupe = False
         self.summary = SUMMARY
+        self.backed = True
 
     def call(self, operation, request):
         batches = request.get("batches", [])
@@ -32,6 +33,8 @@ class FakeDriver:
             return dict(holder="A", lease_epoch=self.epoch, ingest_ready=True, db_writable=True)
         if operation == "b_archive":
             return {"status": self.archive}
+        if operation == "write_ready":
+            return {"status": "ready" if self.backed else "blocked"}
         if operation == "dedupe_ok":
             stamp = datetime.now(timezone.utc) - timedelta(hours=self.dedupe_age, seconds=1)
             return dict(consumer="processor", processed_at={
@@ -126,6 +129,13 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "22시간"):
             self.run_stage("first")
         self.assertEqual((self.driver.replies, self.driver.records), ([], set()))
+
+    def test_unconnected_backend_blocks_before_recording_or_replaying(self):
+        self.driver.backed = False
+        with self.assertRaisesRegex(Blocked, "B1"):
+            self.run_stage("first")
+        self.assertEqual((self.driver.replies, self.driver.records), ([], set()))
+        self.assertFalse((self.path / "state.json").exists())
 
     def test_conflict_partial_selection_and_existing_b_seal(self):
         self.plan["result"]["conflicting_event_ids"] = ["collision"]

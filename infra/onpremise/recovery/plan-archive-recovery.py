@@ -159,6 +159,7 @@ def reconcile(record, raw_b, garage, b1_inventory=None, *, replay_manifest=None)
         "next_step": step,
         "source_batches": len(batches),
         "source_events": len(source),
+        "event_ids_sha256": hashlib.sha256(("\n".join(sorted(source)) + "\n").encode()).hexdigest(),
         "matched_events": len(overlap - conflicts - repeated),
         "missing_events": len(missing),
         "missing_event_ids": sorted(missing),
