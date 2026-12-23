@@ -1,6 +1,7 @@
 # 명령 라우터 시험 (#111 실패 분류, #135 lease 주인별 대상): python3 -m unittest infra/aws/tests/test_command_router.py
 import json, os, socket, sys, threading, time, types, unittest, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import Mock, patch
 
 sys.modules["boto3"] = types.SimpleNamespace(client=lambda *a, **k: None)  # 로컬엔 boto3 불필요
 os.environ.update(TARGET_URL="http://127.0.0.1:1/v1/instructions", QUEUE_URL="q",
@@ -8,6 +9,7 @@ os.environ.update(TARGET_URL="http://127.0.0.1:1/v1/instructions", QUEUE_URL="q"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "files"))
 import command_router as cr
 READ_LEASE = cr.read_lease  # 원본 보관 (가짜로 바꾸기 전)
+ENQUEUE = cr.enqueue
 
 SIG = {"X-Jammy-Key-Id": "k", "X-Jammy-Timestamp": "1", "X-Jammy-Signature": "s"}
 
@@ -221,6 +223,41 @@ class HolderRouteTest(RouterBase):
     def test_code_fits_ssm(self):
         # SSM Advanced 파라미터 한도 8KB
         self.assertLessEqual(os.path.getsize(cr.__file__), 8192)
+
+
+class QueueContractTest(unittest.TestCase):
+    def test_retry_keeps_group_dedup_id_signature_and_body(self):
+        sqs = Mock()
+        body = b'{"instruction_id":"cmd-1", "valid_until":"2026-12-22T00:20:00Z"}'
+        with patch.object(cr, "sqs", sqs):
+            ENQUEUE(body, 1797898500, "cmd-1", SIG)
+            ENQUEUE(body, 1797898499, "cmd-1", SIG)
+            ENQUEUE(body.replace(b"cmd-1", b"cmd-2"), 1797898500, "cmd-2", SIG)
+
+        calls = [call.kwargs for call in sqs.send_message.call_args_list]
+        self.assertEqual([call["MessageGroupId"] for call in calls], ["commands"] * 3)
+        self.assertEqual([call["MessageDeduplicationId"] for call in calls], ["cmd-1", "cmd-1", "cmd-2"])
+        self.assertEqual(calls[0]["QueueUrl"], cr.QUEUE)
+        self.assertEqual(calls[0]["MessageBody"].encode(), body)
+        self.assertEqual(calls[0]["MessageAttributes"], {
+            "valid_until": {"DataType": "Number", "StringValue": "1797898500"},
+            **{key: {"DataType": "String", "StringValue": value} for key, value in SIG.items()},
+        })
+
+    def test_queue_validity_caps_at_nine_hundred_seconds(self):
+        received = cr.to_unix("2026-12-22T00:00:00Z")
+        self.assertEqual(cr.valid_until({"valid_until": "2026-12-22T00:20:00Z"}, received), received + 900)
+        self.assertEqual(cr.valid_until({"valid_until": "2026-12-22T00:03:00Z"}, received), received + 180)
+        self.assertIsNone(cr.valid_until({"valid_until": "2026-12-22T00:03:00"}, received))
+
+    def test_queue_configuration_is_fifo_with_explicit_dedup_and_retention(self):
+        source = os.path.join(os.path.dirname(cr.__file__), "..", "sqs.tf")
+        with open(source, encoding="utf-8") as queue:
+            commands = queue.read().split('resource "aws_sqs_queue" "commands" {', 1)[1].split("\n}", 1)[0]
+        self.assertRegex(commands, r'\bname\s*=\s*"jammy-commands\.fifo"')
+        self.assertRegex(commands, r'\bfifo_queue\s*=\s*true')
+        self.assertRegex(commands, r'\bcontent_based_deduplication\s*=\s*false')
+        self.assertRegex(commands, r'\bmessage_retention_seconds\s*=\s*3600')
 
 
 if __name__ == "__main__":
