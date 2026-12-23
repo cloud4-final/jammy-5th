@@ -61,4 +61,8 @@ scripts/a-failback.sh seal-retry <복귀 ID> --dry-run
 scripts/a-failback.sh seal-retry <복귀 ID>
 ```
 
-재시도는 A lease가 해당 B epoch의 바로 다음 epoch이고 유효하며, B 수신기·보관기의 목표 개수와 Pod가 모두 0, 두 소비자 대기·미ACK가 0이고, raw-b 보존 범위가 수신 종료 직후와 일치할 때 실행한다. 기존 `SEAL_PROOF_PROVIDER`로 raw-b와 AWS를 다시 대조하고 게시 직전 상태도 다시 확인한다. `B 봉인 재시도` 승인 뒤 기존 조건부 게시 Job을 실행한다. A·B 앱 개수, DB, Flux, lease를 바꾸지 않는다. B 입구가 이미 열렸거나 원본 범위가 바뀌면 해당 회차의 재정산은 보류한다.
+재시도 전에 A lease가 해당 B epoch의 바로 다음 epoch이고 유효한지, B 보관기 목표가 0인지, 두 소비자의 대기·미ACK가 0인지 확인한다. raw-b 보존 범위는 수신 종료 직후와 같아야 한다. 검토한 B Flux 객체를 중지하고 진행 중인 적용이 모두 끝난 창에서 실행한다. `--dry-run`은 B 앱을 줄이지 않는다.
+
+`B 봉인 재시도` 승인 뒤, 같은 실행기에서 B 수신기 원래 개수를 `seal-retry-ingest.restore`에 기록하고 일시적으로 0으로 줄인다. B 수신·보관 Pod 종료를 확인한 뒤 기존 검증기로 raw-b와 AWS를 다시 대조한다. 범위 또는 Flux가 바뀌면 게시를 보류한다. 실행 후 수신기 개수와 Ready를 원복한다. DB, lease, Flux 설정은 작업자가 별도 절차로 관리한다.
+
+연결이 끊겨 봉인 Job 종료나 A lease를 확인할 수 없으면 원복 상태 파일을 남겨 다음 실행을 막는다. B 입구를 다시 열기 전에 현재 A lease, Job 종료, 다른 운영 작업 여부를 확인한다. 파일에 기록된 원래 개수로 원복하고 `rollout status`를 확인한 뒤, 처리한 원복 기록으로 보관한다. B Flux는 원복이 끝난 다음 기존 절차로 재개한다.
