@@ -61,10 +61,16 @@ Kubernetes 연결과 함께 명령 종료 시 통로를 닫는다.
 직전에 lease가 여전히 같은 A epoch이고 만료 전이면 `a-recovered-<복귀 ID>.json`을
 복귀 로그 디렉터리에 남기고 `after-failback.py`를 백그라운드에서 실행한다.
 
-- 복귀를 실행하는 기기에서 기존 승인된 `~/.local/share/jammy-recovery/current/check`가
-  필요하다. 실행기가 다른 장비에 있다면 완료 기록을 그 장비의 승인 경로로 전달한 뒤
-  `python3 after-failback.py /absolute/path/to/a-recovered-<복귀 ID>.json`으로 시작할 수 있다.
-  시작 기록과 오류는 복귀 디렉터리의 `recovery-check-<복귀 ID>.txt`에서 확인한다.
+- 복귀 기기에 기존 승인된 `~/.local/share/jammy-recovery/current/check`가 있으면 곧바로
+  읽기 검사를 시작한다. 다른 기기에 있는 경우 기본 SSH 경로 `hsys2@cp-b2`로 복귀 완료
+  JSON만 보낸다. 운영자가 별도 승인 SSH 경로를 쓰면 `FAILBACK_EVENT_HOST`로 지정한다.
+  `cp-b2`의 `/usr/local/lib/jammy-recovery/failback-relay.py`는 `/var/lib/jammy-failback/events`에
+  회차별로 원본을 한 번 저장한다. 같은 파일의 재전송은 허용하고 다른 본문으로 덮어쓰기를 거부한다.
+  같은 회차 원본을 보내는 계정만 디렉터리에 쓸 수 있도록 하고, 수신 계정에는 읽기·탐색만 허용한다.
+- 기존 읽기 실행기가 있는 운영자 기기에서 `failback-relay.py receive <SSH 대상> --jump <기존 점프 호스트>
+  --identity-file <기존 키 경로>`를 주기적으로 실행한다. `cp-b2`에서 받은 완료 기록은 기존
+  `after-failback.py`에 넘긴다. 같은 회차의 완료된 검사는 다시 호출하지 않는다. 시작 기록과
+  전송 오류는 복귀 실행기 디렉터리의 `recovery-check-<복귀 ID>.txt`에서 확인한다.
 - B 마지막 봉인이 게시된 경우 해당 회차의 검증된 범위와 이벤트 해시에서 읽기 계획을
   만든다. 같은 범위의 AWS 마커 및 실제 Parquet 검증이 완성된 경우에만
   `not_needed_b_sealed`다.

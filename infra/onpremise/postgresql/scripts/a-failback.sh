@@ -40,6 +40,7 @@ FLUX_STATE=${FLUX_STATE:-$HOME/dr-evidence}   # 스크립트가 멈춘 Flux 객�
 SEAL_PROFILE=${SEAL_PROFILE:-solar}
 SEAL_OWNER=${SEAL_OWNER:-ingest-b}   # 봉인 대상 = 멈춘 B 수신기의 INSTANCE_ID
 SEAL_PROOF_PROVIDER=${SEAL_PROOF_PROVIDER:-}
+FAILBACK_EVENT_HOST=${FAILBACK_EVENT_HOST:-hsys2@cp-b2}
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 A_REQUIRED=${A_REQUIRED:-"jammy-platform-dispatcher jammy-platform-processor jammy-platform-ingest-a1 jammy-platform-ingest-a2 jammy-platform-instruction-api"}   # flux-resume 때 1개 이상 준비돼야 하는 A 앱
 MAX_LAG=${MAX_LAG:-16777216}   # db-main이 db-b2보다 이만큼(바이트) 이상 뒤처지면 복귀 안 함
@@ -387,8 +388,14 @@ emit_recovery_check() {
         raw_b_retained_range:$raw_b_retained_range, b_seal:{hour_utc:$hour_utc,closure:$closure}}' \
       > "$staged" || return 1
   mv "$staged" "$receipt" || return 1
-  nohup python3 "$SCRIPT_DIR/../../recovery/after-failback.py" "$receipt" \
-      </dev/null >> "$STATE/recovery-check-$fid.txt" 2>&1 &
+  if [ -x "$HOME/.local/share/jammy-recovery/current/check" ]; then
+    nohup python3 "$SCRIPT_DIR/../../recovery/after-failback.py" "$receipt" \
+        </dev/null >> "$STATE/recovery-check-$fid.txt" 2>&1 &
+  else
+    timeout 20 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 -- \
+      "$FAILBACK_EVENT_HOST" 'python3 /usr/local/lib/jammy-recovery/failback-relay.py publish' \
+      < "$receipt" >> "$STATE/recovery-check-$fid.txt" 2>&1 || return 1
+  fi
   echo "A 복귀 뒤 재주입 읽기 점검 요청: $receipt"
 }
 
@@ -865,7 +872,7 @@ mv "$STATE/a-replicas.txt" "$STATE/a-replicas.done-$(date +%m%d-%H%M).txt"; mv "
 if [ "$ok" = t ] && lease_state && [ "$L_HOLDER" = A ] &&
    [ "$L_EPOCH" = "$a_return_epoch" ] && [ "$L_PAST" -lt 0 ]; then
   emit_recovery_check "$failback_id" "$b_epoch" "$a_return_epoch" ||
-    echo "경고: A 복귀는 완료. 재주입 읽기 점검 기록을 남기지 못함"
+    echo "경고: A 복귀는 완료. 재주입 읽기 점검 연결 실패. $STATE의 완료 기록과 점검 로그 확인"
 else
   echo "재주입 읽기 점검 보류: 같은 A epoch의 가동과 lease 갱신을 확인하세요"
 fi
