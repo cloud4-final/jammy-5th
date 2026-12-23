@@ -477,7 +477,7 @@ if [ $DRY = 1 ]; then
   plan "raw-b processor 남은 것 0 확인 (최대 60초). 0이 아니면 lease 전환 안 하고 ingest-b 원래대로"
   plan "B 마지막 시간 봉인 ($SEAL_OWNER, $SEAL_PROFILE): 보관 대기 0 → archiver-b 끄기 → raw-b/AWS 회차별 대조 → archiver seal. 실패하면 '봉인 미완료'로 남기고 계속"
   plan "lease 전환: holder B→A, epoch ${L_EPOCH}→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
-  plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인. publisher가 있으면 0으로 줄이고 Pod 0개 확인"
+  plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인. publisher가 있으면 0으로 줄이고 Pod 0개 확인 (실패 시 경고 후 계속)"
   plan "db-b2 정상 종료, db-main이 종료 체크포인트까지 WAL을 재생했는지 확인"
   plan "승격 직전 A 만료 lease·이번 epoch, A/B 앱 Pod 0개와 B 종료 증거를 다시 확인"
   plan "db-main 승격"
@@ -560,10 +560,11 @@ echo "B fence: $fz (true면 B 쓰기 멈춤 확인, 아니어도 다음 단계�
 step "3 B 앱 0"
 [ -s "$STATE/b-replicas.txt" ] || kb get deploy "${B_APPS[@]}" --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/b-replicas.txt"
 kb scale deploy "${B_APPS[@]}" --replicas=0 >/dev/null || die "B 앱 0으로 줄이기 실패 (cp-b2 접속 확인). lease는 A, A 앱은 0이라 새 지시는 SQS에서 대기"
-publisher=$(kb get deploy "$B_PUBLISHER" --ignore-not-found -o name) || die "B portal-publisher 조회 실패"
+publisher=$(kb get deploy "$B_PUBLISHER" --ignore-not-found -o name) || echo "경고: B portal-publisher 조회 실패. A 복귀 계속"
 if [ -n "$publisher" ]; then
-  kb scale "$publisher" --replicas=0 >/dev/null || die "B portal-publisher 0으로 줄이기 실패"
-  wait_zero kb "$B_PUBLISHER-" "B portal-publisher"
+  if ! { kb scale "$publisher" --replicas=0 >/dev/null && (wait_zero kb "$B_PUBLISHER-" "B portal-publisher") >/dev/null; }; then
+    echo "경고: B portal-publisher를 0으로 줄이지 못함. A 복귀 계속. 복귀 뒤 직접 확인"
+  fi
 fi
 wait_zero kb "$B_CORE" "B 앱"
 echo "B 앱 모두 0 (Pod 0개 확인)"
