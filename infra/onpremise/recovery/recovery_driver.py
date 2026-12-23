@@ -124,12 +124,19 @@ def archived_b(s3, request, read_rows):
 
 def open_a_db():
     import psycopg
+    from psycopg.conninfo import conninfo_to_dict
 
     path = Path(os.environ["JAMMY_RECOVERY_A_DSN"])
     if path.stat().st_mode & 0o077:
         raise ValueError("The A database connection file must be owner-only")
-    return psycopg.connect(path.read_text().strip(), connect_timeout=5,
-                           options="-c statement_timeout=8000 -c lock_timeout=1000")
+    config = conninfo_to_dict(path.read_text().strip())
+    for key in ("host", "hostaddr", "port", "dbname", "user", "service"):
+        config.pop(key, None)
+    return psycopg.connect(
+        **dict(config, host="127.0.0.1", hostaddr="127.0.0.1", port=15432,
+               dbname="jammy", user="jammy_reader", connect_timeout=5,
+               options="-c default_transaction_read_only=on -c statement_timeout=8000 -c lock_timeout=1000"),
+    )
 
 
 def check_a_db(conn):
