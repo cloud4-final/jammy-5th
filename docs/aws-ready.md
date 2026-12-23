@@ -136,8 +136,8 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
    portal_tenant_ids         = ["<tenant_id>"]
    portal_foundation_enabled = true
    ```
-2. 먼저 chart pin을 승격한다. jammy-k8s #143을 merge해도 `clusters/site-{a,b}/jammy-platform/source.yaml`의 `ref.commit`이 `af11265`이면 live에는 새 chart가 반영되지 않는다. 클러스터 담당자는 두 파일의 `ref.commit`을 #143 merge commit의 전체 SHA로 올리는 PR을 만들어 merge하고, `kubectl -n jammy get gitrepository jammy-platform-chart -o jsonpath='{.status.artifact.revision}'`이 새 SHA인지 A/B에서 확인한다. §4의 원본 사본도 이 단계가 선행 조건이다. 롤백은 pin을 `af1126516027d16336717a6ed9fcc95a473be21f`로 되돌린다.
-3. CA 보유자는 §1과 같은 방식으로 A/B 게시자 인증서를 발급한다. 클러스터 담당자는 A/B Secret과 SOPS values에 ARN, Roles Anywhere profile, 새 image digest를 반영하고 `PORTAL_LIVE_INTERVAL_SECONDS: "5"`를 켠다. `portal/_live/now.json.gz`의 `LastModified`가 5초 간격으로 갱신되는지 확인한다. B AWS 단독 모드는 평시 replicas 0을 유지한다.
+2. 게시 전에 app PR #138, #143, #144가 `main`에 merge되고 `portal-publisher`, `portal-web` image가 발행됐는지 확인한다. 5초 게시는 #143 이후 image에만 있다. 그다음 chart pin을 승격한다. jammy-k8s #143을 merge해도 `clusters/site-{a,b}/jammy-platform/source.yaml`의 `ref.commit`이 `af11265`이면 live에는 새 chart가 반영되지 않는다. 클러스터 담당자는 두 파일의 `ref.commit`을 #143 merge commit의 전체 SHA로 올리는 PR을 만들어 merge하고, `kubectl -n flux-system get gitrepository jammy-platform-chart -o jsonpath='{.status.artifact.revision}'`이 새 SHA인지 A/B에서 확인한다. §4의 원본 사본도 이 단계가 선행 조건이다. 롤백은 pin을 `af1126516027d16336717a6ed9fcc95a473be21f`로 되돌린다.
+3. CA 보유자는 §1과 같은 방식으로 A/B 게시자 인증서를 발급한다. 클러스터 담당자는 A/B Secret과 SOPS values에 ARN, Roles Anywhere profile, 새 `portal-publisher` image digest를 반영하고 `PORTAL_LIVE_INTERVAL_SECONDS: "5"`를 켠다. `portal/_live/now.json.gz`의 `LastModified`가 5초 간격으로 갱신되는지 확인한다. B AWS 단독 모드는 평시 replicas 0을 유지한다.
 4. `jammy/portal-users`에 운영 계정과 tenant 매핑을 넣는다. 설비 매핑을 쓸 때만 `portal_plants_enabled=true`로 이름을 만든 뒤 `jammy/portal-plants`를 넣는다. username에는 `:`를 쓸 수 없고 좌표는 위도 33.0~38.7, 경도 125.6~129.8 안이어야 한다.
 
    ```sh
@@ -187,7 +187,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
 ## 7. 외부 상태 게시
 
 1. 게시자가 AWS에 올리는 전체 tenant 집합을 `portal_tenant_ids`에 반영한다. 한 tenant라도 `latest.json`이 없으면 전체 `data.state`가 `checking`이므로 새 tenant는 첫 게시를 확인한 뒤 추가한다. lease는 DB writer만, heartbeat는 observability hub의 Watchdog만 나타낸다.
-2. apply 전 `aws lambda get-account-settings --query AccountLimit`로 동시 실행 한도를 확인한다(`reserved_concurrent_executions = 1`). `public_status_enabled=true`를 적용한다. relay에 `PORTAL_PUBLIC_STATUS_KEY`가 추가되어 instance가 교체된다.
+2. apply 전 `aws lambda get-account-settings --query AccountLimit`로 동시 실행 한도를 확인한다(`reserved_concurrent_executions = 1`). `public_status_enabled=true`를 적용한다. relay에 `PORTAL_PUBLIC_STATUS_KEY`가 추가된다. `relay_count=1`이면 instance가 자동 교체된다. `relay_count=2`이면 자동 교체되지 않으므로 §6.10처럼 한 대씩 종료한다. `portal_plants_enabled`를 바꿀 때도 같다.
 3. `public/status.json`의 `service.state`, `data.state`, `data.as_of`, `last_checked_at`을 확인한다. 180초를 넘은 데이터는 stale이고 Lambda가 멈추면 portal은 3분 뒤 확인 중으로 표시한다. 거점 portal에 표시할 공개 URL은 제공하지 않는다.
 4. rollback은 `public_status_enabled=false`를 적용한다.
 

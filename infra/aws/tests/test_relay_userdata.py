@@ -47,6 +47,10 @@ class RelayBootTest(unittest.TestCase):
         host, result = boot(self, {"apt-get": "exit 100\n"})
         self.assert_replaced(host, result)
 
+    def test_image_that_never_starts_replaces_the_instance(self):
+        host, result = boot(self, {"docker": '[ "$1" = run ] && exit 1\n'})
+        self.assert_replaced(host, result)
+
     def test_unreadable_stored_certificate_is_reissued(self):
         host, result = boot(self, {"aws": '[ "$2" = get-secret-value ] && { echo None; exit 0; }\n'})
         self.assertEqual(result.returncode, 0, result.stderr)
