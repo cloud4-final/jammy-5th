@@ -67,8 +67,11 @@ resource "aws_iam_group" "airflow_meta_operators" {
 }
 
 resource "aws_iam_user_group_membership" "dajeong" {
-  user   = aws_iam_user.dajeong.name
-  groups = [aws_iam_group.airflow_meta_operators.name]
+  user = aws_iam_user.dajeong.name
+  groups = [
+    aws_iam_group.airflow_meta_operators.name,
+    aws_iam_group.lease_operators.name, # lease 역할 입장권 (#234)
+  ]
 }
 
 resource "aws_iam_group_policy" "airflow_meta_operators" {

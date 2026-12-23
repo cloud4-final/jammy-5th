@@ -21,6 +21,7 @@ locals {
   lease_operator_principals = [
     "arn:aws:iam::${data.aws_caller_identity.current.account_id}:user/seokhyun",
     aws_iam_user.hyeonseo.arn,
+    aws_iam_user.dajeong.arn, # (#234)
   ]
 }
 
