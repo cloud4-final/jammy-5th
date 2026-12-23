@@ -366,6 +366,32 @@ seal_retry_restore() {
   exit "$status"
 }
 
+emit_recovery_check() {
+  local fid=$1 old_epoch=$2 new_epoch=$3 closure=null range=null
+  local receipt="$STATE/a-recovered-$fid.json" staged status=incomplete
+  if [ "$SEAL_PUBLISHED" = 1 ]; then
+    status=published
+    closure=$(jq -ce . "$STATE/seal-evidence-$fid.json") || return 1
+  fi
+  range=$(jq -ce --arg id "$fid" --arg epoch "$old_epoch" '
+      select(.id == $id and .epoch == $epoch) | [(.first|tonumber), (.last|tonumber)]
+    ' "$STATE/seal-retry-$fid.json" 2>/dev/null) || range=null
+  staged=$(mktemp "$STATE/.a-recovered-$fid.XXXXXXXX") || return 1
+  jq -n --arg recovery_id "$fid" --argjson b_lease_epoch "$old_epoch" \
+      --argjson a_lease_epoch "$new_epoch" --arg completed_at_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      --arg b_seal_status "$status" --arg hour_utc "$SEAL_WINDOW_UTC" \
+      --argjson raw_b_retained_range "$range" --argjson closure "$closure" \
+      '{schema_version:1, event:"a_failback_complete", recovery_id:$recovery_id,
+        a_ready:true, completed_at_utc:$completed_at_utc, a_lease_epoch:$a_lease_epoch,
+        b_lease_epoch:$b_lease_epoch, b_seal_status:$b_seal_status,
+        raw_b_retained_range:$raw_b_retained_range, b_seal:{hour_utc:$hour_utc,closure:$closure}}' \
+      > "$staged" || return 1
+  mv "$staged" "$receipt" || return 1
+  nohup python3 "$SCRIPT_DIR/../../recovery/after-failback.py" "$receipt" \
+      </dev/null >> "$STATE/recovery-check-$fid.txt" 2>&1 &
+  echo "A 복귀 뒤 재주입 읽기 점검 요청: $receipt"
+}
+
 seal_from_stream() {
   local fid=$1 epoch=$2 gone=$3 stream=$4 first last proof answer hour ev
   read -r first last <<<"$stream"
@@ -395,7 +421,12 @@ seal_from_stream() {
     SEAL_RESULT="봉인 미완료: 게시 직전 lease, B 소비자 또는 raw-b 범위 변경"
     return 1
   fi
-  if seal_job "$hour" "$ev"; then SEAL_RESULT="봉인 완료 ($hour UTC)"; return 0; fi
+  SEAL_WINDOW_UTC=$hour
+  if seal_job "$hour" "$ev"; then
+    SEAL_PUBLISHED=1
+    SEAL_RESULT="봉인 완료 ($hour UTC)"
+    return 0
+  fi
   SEAL_RESULT="봉인 미완료: archiver seal 실패, 근거 $ev (위 seal 로그 확인)"; return 1
 }
 
@@ -653,6 +684,8 @@ flux_settle B kxb || die "B Flux 적용이 안 끝남 (아무것도 안 바뀜)"
 echo "Flux: A $(flux_summary kxa), B $(flux_summary kxb)"
 safety_check before-failback
 SEAL_RESULT="안 함 (lease가 이미 A였음)"
+SEAL_PUBLISHED=0
+SEAL_WINDOW_UTC=""
 
 step "2 lease A 전환"
 if [ "$L_HOLDER" = B ]; then
@@ -702,6 +735,7 @@ if [ "$L_HOLDER" = B ]; then
     || b_back "lease 전환 실패 또는 시간 초과"
   lease_state && [ "$L_HOLDER" = A ] || b_back "전환 뒤 lease A 확인 안 됨"
 fi
+a_return_epoch=$L_EPOCH
 echo "lease: holder=A epoch=$L_EPOCH (A dispatcher·processor는 db-main 승격 전까지 0개)"
 for i in $(seq 1 6); do
   fz=$(pq db-b2 "select coalesce((select fenced::text from jammy.site_lease_state where site_id='jammy-b'),'-')" 2>/dev/null || echo -)
@@ -828,3 +862,10 @@ echo "Flux: A $(flux_summary kxa), B $(flux_summary kxb) (멈춘 그대로. 앱 
 echo "확인 남음: 첫 신규 지시 ACK (commands acked), A 큐 해소, 백업 완료, B 체류 계량 재주입 후 누락·중복 0"
 echo "전체 걸린 시간: $(( $(date +%s) - T0 ))초, 기록: $LOG"
 mv "$STATE/a-replicas.txt" "$STATE/a-replicas.done-$(date +%m%d-%H%M).txt"; mv "$STATE/b-replicas.txt" "$STATE/b-replicas.done-$(date +%m%d-%H%M).txt"
+if [ "$ok" = t ] && lease_state && [ "$L_HOLDER" = A ] &&
+   [ "$L_EPOCH" = "$a_return_epoch" ] && [ "$L_PAST" -lt 0 ]; then
+  emit_recovery_check "$failback_id" "$b_epoch" "$a_return_epoch" ||
+    echo "경고: A 복귀는 완료. 재주입 읽기 점검 기록을 남기지 못함"
+else
+  echo "재주입 읽기 점검 보류: 같은 A epoch의 가동과 lease 갱신을 확인하세요"
+fi

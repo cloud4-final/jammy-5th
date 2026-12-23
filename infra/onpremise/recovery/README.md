@@ -54,3 +54,24 @@ Kubernetes 연결과 함께 명령 종료 시 통로를 닫는다.
 - 설치 설정의 `a_db_known_hosts`에는 현서님이 확인한 `db-main` ED25519 공개 호스트 키 파일의 절대 경로를 둔다.
 - `a-reader.dsn`은 파일 모드 `0600`으로 관리하고 인증은 기존 인계 경로를 사용한다. 쓰기 권한이 없는 `jammy_reader`와 `jammy` DB만 사용한다.
 - 처음에는 과거 봉인이 있는 회차를 `check`로 조회한다. 대조가 필요한 회차는 DB 읽기 권한과 중복 검사 결과가 모두 확인되어야 진행할 수 있다.
+
+## A 복귀 완료 후 읽기 점검
+
+`a-failback.sh switchover`는 A DB와 앱 복구, lease 갱신과 fence 해제를 확인한다. 종료
+직전에 lease가 여전히 같은 A epoch이고 만료 전이면 `a-recovered-<복귀 ID>.json`을
+복귀 로그 디렉터리에 남기고 `after-failback.py`를 백그라운드에서 실행한다.
+
+- 복귀를 실행하는 기기에서 기존 승인된 `~/.local/share/jammy-recovery/current/check`가
+  필요하다. 실행기가 다른 장비에 있다면 완료 기록을 그 장비의 승인 경로로 전달한 뒤
+  `python3 after-failback.py /absolute/path/to/a-recovered-<복귀 ID>.json`으로 시작할 수 있다.
+  시작 기록과 오류는 복귀 디렉터리의 `recovery-check-<복귀 ID>.txt`에서 확인한다.
+- B 마지막 봉인이 게시된 경우 해당 회차의 검증된 범위와 이벤트 해시에서 읽기 계획을
+  만든다. 같은 범위의 AWS 마커 및 실제 Parquet 검증이 완성된 경우에만
+  `not_needed_b_sealed`다.
+- 미봉인 회차는 같은 ID·epoch로 작성한 `plan.json`을 사용한다. 계획이 없으면 승인된
+  `record.json`, `raw-inventory.csv`, `garage-inventory.csv`, `raw-manifest.jsonl`로
+  기존 대조 도구가 계획을 만든다. 입력이 준비되지 않았으면 `waiting_for_verified_inputs`를
+  보존한다. 증거가 들어온 뒤 같은 이벤트로 다시 확인할 수 있다.
+- 결과는 `~/jammy-recovery/<복귀 ID>/automatic-check.json`에 저장한다. 같은 회차의
+  완료된 읽기 확인은 기록을 재사용한다. epoch·회차·B 범위가 다르면 보류한다.
+  운영 쓰기는 기존 `apply first`와 `apply rest` 단계에서 각각 승인한다.
