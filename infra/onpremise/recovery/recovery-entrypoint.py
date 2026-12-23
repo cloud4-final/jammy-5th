@@ -13,6 +13,33 @@ from tempfile import TemporaryDirectory
 
 
 SITE = {"A": ("jammy-main", "10.11.10.1"), "B": ("jammy-b2", "10.21.20.1")}
+A_DB_DESTINATION = "daji@10.11.11.1"
+A_DB_PROXY = "daji@jammy-main"
+A_DB_FORWARD = "127.0.0.1:15432:127.0.0.1:5432"
+
+
+@contextmanager
+def a_reader_tunnel(settings, dsn):
+    if dsn.stat().st_mode & 0o077:
+        raise ValueError("The A database connection file must be owner-only")
+    known_hosts = Path(settings["a_db_known_hosts"]).expanduser()
+    if not known_hosts.is_absolute() or not known_hosts.is_file():
+        raise ValueError("The approved A database host key file is required")
+
+    with TemporaryDirectory(prefix="jammy-recovery-db-", dir="/tmp") as tmp:
+        control = str(Path(tmp) / "ssh")
+        subprocess.run(
+            ["ssh", "-M", "-S", control, "-fnNT", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+             "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=yes",
+             "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", f"UserKnownHostsFile={known_hosts}",
+             "-J", A_DB_PROXY, "-L", A_DB_FORWARD, A_DB_DESTINATION],
+            check=True, timeout=12, stdin=subprocess.DEVNULL,
+        )
+        try:
+            yield
+        finally:
+            subprocess.run(["ssh", "-S", control, "-O", "exit", A_DB_DESTINATION],
+                           check=False, timeout=8, capture_output=True)
 
 
 @contextmanager
@@ -73,6 +100,8 @@ def main():
         for site in ("B", "A"):
             command = stack.enter_context(tunnel(site, settings["kubectl"], home / "jammy-handover-secrets"))
             runtime[f"JAMMY_RECOVERY_KUBECTL_{site}"] = json.dumps(command)
+        if "JAMMY_RECOVERY_A_DSN" in runtime:
+            stack.enter_context(a_reader_tunnel(settings, paths["JAMMY_RECOVERY_A_DSN"]))
         return subprocess.run([sys.executable, str(release / "run-archive-recovery.py"),
                                args.command, args.recovery_id, *options, *driver],
                               env={**os.environ, **runtime}).returncode

@@ -45,3 +45,12 @@
 - `write_ready`는 운영 환경 변수·필수 Secret/ConfigMap·A 전용 DB 조회 권한·해당 Job의 서버 dry-run을 확인한다. 현재 환경의 누락 조건을 반환하고, 검증되지 않으면 실행기는 Job이나 S3 본문을 쓰기 전에 멈춘다. 계량 Job은 기존과 같이 첫 1배치와 나머지 각각의 승인 키를 사용한다.
 
 - iMac 고정 실행 경로에서는 `check RECOVERY_ID EPOCH`로 확인하고, 승인된 경우 `apply RECOVERY_ID first|rest PLAN_SHA256`을 실행한다. 준비 파일은 버전 고정 실행기의 `deployment.json`, 같은 설치 폴더의 `a-reader.dsn`, 회차 폴더의 `raw-inventory.csv`와 `raw-manifest.jsonl`이다. 비밀이 담긴 파일은 소유자 전용으로 보관한다.
+## A 계량 대조용 DB 연결
+
+iMac 실행기는 로컬에 읽기 전용 연결 파일이 설정된 경우에만 `jammy-main`을 거쳐
+`db-main`의 PostgreSQL에 접속한다. 로컬 `127.0.0.1:15432`에서 연결하고
+Kubernetes 연결과 함께 명령 종료 시 통로를 닫는다.
+
+- 설치 설정의 `a_db_known_hosts`에는 현서님이 확인한 `db-main` ED25519 공개 호스트 키 파일의 절대 경로를 둔다.
+- `a-reader.dsn`은 파일 모드 `0600`으로 관리하고 인증은 기존 인계 경로를 사용한다. 쓰기 권한이 없는 `jammy_reader`와 `jammy` DB만 사용한다.
+- 처음에는 과거 봉인이 있는 회차를 `check`로 조회한다. 대조가 필요한 회차는 DB 읽기 권한과 중복 검사 결과가 모두 확인되어야 진행할 수 있다.
