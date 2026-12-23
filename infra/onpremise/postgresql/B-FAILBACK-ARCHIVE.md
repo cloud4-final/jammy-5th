@@ -51,3 +51,18 @@ A 승격 전에는 현재 실행의 B 종료 체크포인트와 A 복제 상태�
 체크포인트는 WAL 재생의 하한으로 사용한다. 검사기 통과 뒤 양쪽 앱, B DB 정지, lease를 다시 확인한다.
 
 B 원본 봉인 근거가 없는 경우에는 봉인 미완료를 기록한다. A 승격 가능 여부는 DB·WAL·lease 점검에서 별도로 판정한다.
+
+### A 복귀 후 B 봉인만 재시도
+
+`switchover`가 B 입구를 닫고 processor 대기·미ACK 0을 확인하면, 당시 B lease epoch·수신 종료 시각·raw-b 범위를 같은 `LOG_DIR`의 `seal-retry-<복귀 ID>.json`에 남긴다. 봉인 검증기가 실패해도 그 기록은 보존한다. 복귀 ID는 `switchover` 로그 파일 이름에서 `.txt`를 뺀 값이다.
+
+```sh
+scripts/a-failback.sh seal-retry <복귀 ID> --dry-run
+scripts/a-failback.sh seal-retry <복귀 ID>
+```
+
+재시도 전에 A lease가 해당 B epoch의 바로 다음 epoch이고 유효한지, B 보관기 목표가 0인지, 두 소비자의 대기·미ACK가 0인지 확인한다. raw-b 보존 범위는 수신 종료 직후와 같아야 한다. 검토한 B Flux 객체를 중지하고 진행 중인 적용이 모두 끝난 창에서 실행한다. `--dry-run`은 B 앱을 줄이지 않는다.
+
+`B 봉인 재시도` 승인 뒤, 같은 실행기에서 B 수신기 원래 개수를 `seal-retry-ingest.restore`에 기록하고 일시적으로 0으로 줄인다. B 수신·보관 Pod 종료를 확인한 뒤 기존 검증기로 raw-b와 AWS를 다시 대조한다. 범위 또는 Flux가 바뀌면 게시를 보류한다. 실행 후 수신기 개수와 Ready를 원복한다. DB, lease, Flux 설정은 작업자가 별도 절차로 관리한다.
+
+연결이 끊겨 봉인 Job 종료나 A lease를 확인할 수 없으면 원복 상태 파일을 남겨 다음 실행을 막는다. B 입구를 다시 열기 전에 현재 A lease, Job 종료, 다른 운영 작업 여부를 확인한다. 파일에 기록된 원래 개수로 원복하고 `rollout status`를 확인한 뒤, 처리한 원복 기록으로 보관한다. B Flux는 원복이 끝난 다음 기존 절차로 재개한다.

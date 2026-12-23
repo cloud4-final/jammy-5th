@@ -4,6 +4,7 @@
 #   a-failback.sh preflight             합동시험 전 실행 환경과 B 조회 경로 확인
 #   a-failback.sh rejoin     [--dry-run]  1단계: A를 조용히 시키고, A DB 3대를 B 뒤에 붙임 (B는 계속 운영)
 #   a-failback.sh switchover [--dry-run]  2단계: 점검 시간에 주 DB를 db-main으로 되돌림 (몇 분 저장 멈춤)
+#   a-failback.sh seal-retry <복귀 ID> [--dry-run]  복귀 뒤 같은 B 보관분의 봉인만 다시 실행
 #   a-failback.sh flux-resume [--dry-run] 3단계: 앱 개수·복제 확인 뒤 스크립트가 멈춘 Flux를 다시 켬 (처음에는 사람이 따로 실행)
 # Flux: rejoin은 A 앱을 줄이기 전에 A Flux를 멈춤, switchover는 A·B Flux가 멈춰 있는지 확인(안 멈췄으면 멈춤)
 # B 마지막 시간 봉인: switchover에서 raw-b processor 0 확인 뒤·lease 전환 전에 시도. 실패하면 "봉인 미완료"로 남기고 복귀는 계속
@@ -13,8 +14,17 @@
 # DB 비밀번호는 화면에 안 나옴: db-a1의 접속 설정 줄을 서버끼리 그대로 옮겨 씀
 set -euo pipefail
 
-MODE=${1:-}; DRY=0; [ "${2:-}" = "--dry-run" ] && DRY=1
-case "$MODE" in preflight|rejoin|switchover|flux-resume) ;; *) echo "사용: $0 preflight|rejoin|switchover|flux-resume [--dry-run]"; exit 2;; esac
+MODE=${1:-}; DRY=0
+case "$MODE" in
+  seal-retry)
+    SEAL_RETRY_ID=${2:-}
+    [[ "$SEAL_RETRY_ID" =~ ^switchover-[0-9]{8}-[0-9]{6}$ && "$#" -le 3 &&
+       ( "$#" -eq 2 || "${3:-}" = --dry-run ) ]] || { echo "사용: $0 seal-retry <복귀 ID> [--dry-run]"; exit 2; }
+    [ "${3:-}" = "--dry-run" ] && DRY=1
+    ;;
+  preflight|rejoin|switchover|flux-resume) [ "${2:-}" = "--dry-run" ] && DRY=1 ;;
+  *) echo "사용: $0 preflight|rejoin|switchover|seal-retry|flux-resume"; exit 2 ;;
+esac
 A_DBS=(db-main db-a1 db-a2)
 B_APPS=(jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b jammy-platform-ingest-b jammy-platform-instruction-api)
 B_OFF="jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b"   # 복귀 뒤 0으로 두는 B 앱
@@ -216,9 +226,14 @@ wait_stream() { # 받는 서버, 기다릴 초
 seal_job() { # 시간, 근거 파일
   local hour=$1 ev=$2 name dep spec i st out
   name="archiver-seal-$(date +%m%d%H%M%S)"
+  if [ "$MODE" = seal-retry ]; then
+    name="${name}-${RANDOM}"
+    printf 'job %s\n' "$name" >> "$retry_restore_file" || return 1
+    retry_job_name=$name
+  fi
   kbi create configmap "$name" --from-file=evidence.json=/dev/stdin < "$ev" >/dev/null || return 1
   dep=$(kb get deploy jammy-platform-archiver-b -o json) || return 1
-  spec=$(jq --arg n "$name" --arg h "$hour" --arg p "$SEAL_PROFILE" --arg o "$SEAL_OWNER" '
+  spec=$(jq --arg n "$name" --arg h "$hour" --arg p "$SEAL_PROFILE" --arg o "$SEAL_OWNER" --arg mode "$MODE" '
     {apiVersion:"batch/v1", kind:"Job", metadata:{name:$n, namespace:"jammy", labels:{"jammy.dr/seal":"true"}},
      spec:{backoffLimit:0, ttlSecondsAfterFinished:604800, template:(.spec.template
        | .spec.restartPolicy="Never"
@@ -227,7 +242,8 @@ seal_job() { # 시간, 근거 파일
            | .command=["/archiver"]
            | .args=["seal","-profile",$p,"-owner",$o,"-hour",$h,"-evidence","/seal/evidence.json"]
            | del(.livenessProbe, .readinessProbe, .startupProbe)
-           | .volumeMounts=((.volumeMounts // []) + [{name:"seal-evidence", mountPath:"/seal", readOnly:true}])])}}' <<<"$dep") || return 1
+           | .volumeMounts=((.volumeMounts // []) + [{name:"seal-evidence", mountPath:"/seal", readOnly:true}])])}}
+     | if $mode == "seal-retry" then .spec.activeDeadlineSeconds = 240 else . end' <<<"$dep") || return 1
   kbi apply -f - <<<"$spec" >/dev/null || return 1
   echo "봉인 Job: $name"
   st='?'; for i in $(seq 1 60); do
@@ -242,7 +258,7 @@ seal_job() { # 시간, 근거 파일
 # B 수신 종료 뒤 JetStream과 AWS를 읽는 현장 검증기가 회차별 근거를 제공한다.
 # 검증이나 봉인 실패는 미완료로 남기고 복귀 자체는 계속한다.
 seal_last_hour() {
-  local fid=$1 epoch=$2 gone=$3 ap='?' i left hour first last ev stream proof answer pods deployments
+  local fid=$1 epoch=$2 gone=$3 ap='?' i left pods stream
   if [ -z "$SEAL_PROOF_PROVIDER" ] || [ ! -x "$SEAL_PROOF_PROVIDER" ]; then
     SEAL_RESULT="봉인 미완료: 승인된 읽기 전용 raw-b/AWS 검증기 미설정"
     return 1
@@ -261,6 +277,97 @@ seal_last_hour() {
   [ "$left" = 0 ] || { SEAL_RESULT="봉인 미완료: archiver-b Pod가 안 사라짐"; return 1; }
   echo "B 보관 대기 0, archiver-b 멈춤"
   stream=$(js_stream_bounds) || { SEAL_RESULT="봉인 미완료: raw-b 범위 조회 실패"; return 1; }
+  seal_from_stream "$fid" "$epoch" "$gone" "$stream"
+}
+
+seal_sources_closed() {
+  local deployments pods
+  deployments=$(kb get deploy jammy-platform-ingest-b jammy-platform-archiver-b -o json) &&
+    jq -e '[.items[] | select(.spec.replicas == 0) | .metadata.name] | sort ==
+           ["jammy-platform-archiver-b", "jammy-platform-ingest-b"]' <<<"$deployments" >/dev/null &&
+    pods=$(kb get pods --no-headers) &&
+    ! grep -qE '^jammy-platform-(ingest-b|archiver-b)-' <<<"$pods"
+}
+
+save_seal_retry() {
+  local fid=$1 epoch=$2 gone=$3 stream first last file
+  stream=$(js_stream_bounds) || return 1
+  read -r first last <<<"$stream"
+  file=$(mktemp "$STATE/.seal-retry-$fid.XXXXXXXX") || return 1
+  if jq -n --arg id "$fid" --arg epoch "$epoch" --arg gone "$gone" \
+      --arg owner "$SEAL_OWNER" --arg profile "$SEAL_PROFILE" --arg first "$first" --arg last "$last" \
+      '{id:$id, epoch:$epoch, gone:$gone, owner:$owner, profile:$profile, first:$first, last:$last}' > "$file" &&
+     mv "$file" "$STATE/seal-retry-$fid.json"; then
+    echo "봉인 재시도 기록: $STATE/seal-retry-$fid.json"
+  else
+    rm -f "$file"
+    return 1
+  fi
+}
+
+seal_retry_ready() {
+  local epoch=$1 stream=$2
+  [[ "$L_HOLDER" = A && "$L_EPOCH" = "$((epoch + 1))" && "$L_PAST" =~ ^-[1-9][0-9]*$ ]] &&
+    [ "$(js_pending processor)" = 0 ] && [ "$(js_pending archiver)" = 0 ] &&
+    [ "$(js_stream_bounds)" = "$stream" ]
+}
+
+seal_retry_flux_held() {
+  local object kind namespace binding
+  for binding in 'kustomization flux-system' 'helmrelease jammy'; do
+    read -r kind namespace <<<"$binding"
+    object=$(kxb -n "$namespace" get "$kind" jammy-platform -o json) || return 1
+    jq -e '.spec.suspend == true and all(.status.conditions[]?;
+      (.type != "Reconciling" or .status != "True") and
+      (.type != "Ready" or .status != "Unknown"))' <<<"$object" >/dev/null || return 1
+  done
+}
+
+seal_retry_replicas() {
+  local snapshot
+  snapshot=$(kb get deploy jammy-platform-ingest-b jammy-platform-archiver-b -o json) || return 1
+  jq -er '.items as $apps | select(($apps | length) == 2) |
+    select(any($apps[]; .metadata.name == "jammy-platform-archiver-b" and .spec.replicas == 0)) |
+    $apps[] | select(.metadata.name == "jammy-platform-ingest-b") | .spec.replicas |
+    select(type == "number" and floor == . and . >= 0)' <<<"$snapshot"
+}
+
+seal_retry_restore() {
+  local status=$1 state current
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [ -n "${retry_job_name:-}" ]; then
+    state=$(kb get job "$retry_job_name" --ignore-not-found -o json) || state=unknown
+    if [ -n "$state" ] && ! jq -e 'any(.status.conditions[]?;
+      (.type == "Complete" or .type == "Failed") and .status == "True")' <<<"$state" >/dev/null 2>&1; then
+      echo "[원복 확인 필요] 봉인 작업 종료를 먼저 확인: $retry_restore_file" >&2
+      exit 1
+    fi
+  fi
+  if [ "$retry_replicas" != 0 ]; then
+    if ! lease_state || [[ "$L_HOLDER" != A || "$L_EPOCH" != "$((retry_epoch + 1))" || ! "$L_PAST" =~ ^-[1-9][0-9]*$ ]]; then
+      echo "[원복 확인 필요] lease 상태 변경. 기록: $retry_restore_file" >&2
+      exit 1
+    fi
+    # The scale precondition avoids overwriting an unrelated replica change.
+    current=$(seal_retry_replicas) || current=unknown
+    if [ "$current" != "$retry_replicas" ]; then
+      kb scale deploy jammy-platform-ingest-b --current-replicas=0 --replicas="$retry_replicas" || {
+        echo "[원복 필요] ingest-b 목표 $retry_replicas 개. 기록: $retry_restore_file" >&2
+        exit 1
+      }
+    fi
+    if ! kb rollout status deploy/jammy-platform-ingest-b --timeout=120s; then
+      echo "[원복 확인 필요] ingest-b 목표 $retry_replicas 개. 기록: $retry_restore_file" >&2
+      exit 1
+    fi
+  fi
+  mv "$retry_restore_file" "$retry_restore_file.done" || exit 1
+  exit "$status"
+}
+
+seal_from_stream() {
+  local fid=$1 epoch=$2 gone=$3 stream=$4 first last proof answer hour ev
   read -r first last <<<"$stream"
   proof=$(mktemp "$STATE/seal-proof-$fid.XXXXXXXX") || return 1
   if ! timeout 90 "$SEAL_PROOF_PROVIDER" "$fid" "$epoch" "$gone" "$SEAL_OWNER" "$SEAL_PROFILE" "$first" "$last" > "$proof"; then
@@ -274,11 +381,7 @@ seal_last_hour() {
   fi
   [ "$(js_stream_bounds)" = "$stream" ] || { SEAL_RESULT="봉인 미완료: 대조 중 raw-b 범위 변경"; return 1; }
   # Flux 또는 수동 조작이 확인 중 B 수신기나 보관기를 다시 켰다면 게시하지 않는다.
-  if ! deployments=$(kb get deploy jammy-platform-ingest-b jammy-platform-archiver-b -o json) ||
-     ! jq -e '[.items[] | select(.spec.replicas == 0) | .metadata.name] | sort ==
-              ["jammy-platform-archiver-b", "jammy-platform-ingest-b"]' <<<"$deployments" >/dev/null ||
-     ! pods=$(kb get pods --no-headers) ||
-     grep -qE '^jammy-platform-(ingest-b|archiver-b)-' <<<"$pods"; then
+  if ! seal_sources_closed; then
     SEAL_RESULT="봉인 미완료: 게시 직전 B 수신기·보관기 정지를 재확인하지 못함"
     return 1
   fi
@@ -286,6 +389,12 @@ seal_last_hour() {
   ev="$STATE/seal-evidence-$fid.json"
   jq -e '.seal' <<<"$answer" > "$ev" || { SEAL_RESULT="봉인 미완료: 근거 파일 만들기 실패"; return 1; }
   echo "봉인 근거: $ev (시간 $hour UTC, 마지막 순번 $last)"
+  if [ "$MODE" = seal-retry ] && ! {
+    seal_retry_flux_held && lease_state && seal_retry_ready "$epoch" "$stream";
+  }; then
+    SEAL_RESULT="봉인 미완료: 게시 직전 lease, B 소비자 또는 raw-b 범위 변경"
+    return 1
+  fi
   if seal_job "$hour" "$ev"; then SEAL_RESULT="봉인 완료 ($hour UTC)"; return 0; fi
   SEAL_RESULT="봉인 미완료: archiver seal 실패, 근거 $ev (위 seal 로그 확인)"; return 1
 }
@@ -293,6 +402,47 @@ seal_last_hour() {
 if [ "$MODE" = preflight ]; then
   preflight
   exit
+fi
+
+if [ "$MODE" = seal-retry ]; then
+  retry_file="$STATE/seal-retry-$SEAL_RETRY_ID.json"
+  fields=$(jq -er --arg id "$SEAL_RETRY_ID" --arg owner "$SEAL_OWNER" --arg profile "$SEAL_PROFILE" '
+      select(.id == $id and .owner == $owner and .profile == $profile)
+      | select(.epoch | test("^[1-9][0-9]{0,11}$"))
+      | select(.gone | test("^[0-9T:.-]+Z$"))
+      | select([.first, .last] | all(test("^[1-9][0-9]*$")))
+      | [.epoch, .gone, .first, .last] | @tsv' "$retry_file") || die "같은 회차의 B 수신 종료 기록을 읽을 수 없음: $retry_file"
+  read -r retry_epoch retry_gone retry_first retry_last <<<"$fields"
+  retry_stream="$retry_first $retry_last"
+  [ -x "$SEAL_PROOF_PROVIDER" ] || die "승인된 읽기 전용 raw-b/AWS 검증기 미설정"
+  [ -f "$LEASE_CTL" ] && lease_login || die "operator 역할 로그인 또는 lease 도구 확인 실패"
+  lease_state && seal_retry_ready "$retry_epoch" "$retry_stream" || die "같은 회차의 A lease, 소비자 잔여 0 및 원본 범위를 확인할 수 없음"
+  retry_replicas=$(seal_retry_replicas) || die "B 수신기 개수 또는 B 보관기 정지를 확인할 수 없음"
+  if [ "$DRY" = 1 ]; then
+    plan "B Flux 적용 종료·정지 확인 후 ingest-b를 잠시 0으로 줄이고 종료 시 $retry_replicas 개로 원복"
+    plan "현재 회차의 raw-b/AWS를 새로 대조한 뒤 봉인 Job만 실행 ($SEAL_RETRY_ID, 마지막 순번 $retry_last)"
+    exit 0
+  fi
+  approve "B 봉인 재시도"
+  seal_retry_flux_held || die "B Flux를 멈추고 진행 중인 적용이 끝난 뒤 재시도"
+  lease_state && seal_retry_ready "$retry_epoch" "$retry_stream" || die "승인 대기 중 A lease·소비자 또는 원본 범위 변경"
+  retry_replicas=$(seal_retry_replicas) || die "승인 뒤 B 수신기 개수를 조회할 수 없음"
+  retry_restore_file="$STATE/seal-retry-ingest.restore"
+  ( umask 077; set -o noclobber; printf '%s %s\n' "$SEAL_RETRY_ID" "$retry_replicas" > "$retry_restore_file" ) ||
+    die "이전 B 수신 원복 상태를 먼저 확인: $retry_restore_file"
+  trap 'seal_retry_restore "$?"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [ "$retry_replicas" != 0 ]; then
+    kb scale deploy jammy-platform-ingest-b --current-replicas="$retry_replicas" --replicas=0 || die "B 수신기 중단 실패"
+  fi
+  wait_zero kb '^jammy-platform-ingest-b-' 'B 수신기'
+  seal_sources_closed && lease_state && seal_retry_ready "$retry_epoch" "$retry_stream" || die "B 수신 중단 중 원본 또는 운영 상태 변경. 봉인 보류"
+  SEAL_RESULT="봉인 결과 확인 실패"
+  seal_from_stream "$SEAL_RETRY_ID" "$retry_epoch" "$retry_gone" "$retry_stream" || die "$SEAL_RESULT"
+  echo "$SEAL_RESULT"
+  exit 0
 fi
 
 echo "A 복귀 $MODE $([ $DRY = 1 ] && echo 미리보기 || echo 실제 실행), 시작 $(TZ=Asia/Seoul date '+%F %T KST')"
@@ -544,8 +694,10 @@ if [ "$L_HOLDER" = B ]; then
   done
   echo "raw-b processor 남은 것: $np (0이면 B 계량 모두 DB 반영)"
   [ "$np" = 0 ] || b_back "B 계량 반영 확인 안 됨 (남은 것 ${np:-?})"
+  failback_id=$(basename "$LOG" .txt)
+  save_seal_retry "$failback_id" "$L_EPOCH" "$GONE" || echo "경고: 봉인 재시도 기록 저장 실패"
   # B 마지막 시간 봉인 (lease 전환 전, B 입구·보관기가 멈춘 상태에서). 실패해도 복귀는 계속
-  if seal_last_hour "$(basename "$LOG" .txt)" "$L_EPOCH" "$GONE"; then echo "$SEAL_RESULT"; else echo "경고: $SEAL_RESULT (복귀는 계속)"; fi
+  if seal_last_hour "$failback_id" "$L_EPOCH" "$GONE"; then echo "$SEAL_RESULT"; else echo "경고: $SEAL_RESULT (복귀는 계속)"; fi
   lease switch --holder B --to A --epoch "$L_EPOCH" --expired --reason "a-failback $(TZ=Asia/Seoul date '+%F %T KST')" \
     || b_back "lease 전환 실패 또는 시간 초과"
   lease_state && [ "$L_HOLDER" = A ] || b_back "전환 뒤 lease A 확인 안 됨"
