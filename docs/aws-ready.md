@@ -55,7 +55,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
    openssl pkey -in tls.key -pubout | openssl dgst -sha256
    ```
 
-3. Kubernetes 담당자는 B context를 확인하고 `jammy` namespace의 기존 `jammy-replayer-b-cert` Secret에서 `tls.crt`와 `tls.key`를 함께 갱신한다. 원본이 GitOps 관리 대상이면 승인된 원본에도 반영한다. 다음 정상 Job에서 AWS lease 읽기 성공을 확인한다. 기존 인증서가 유효하면 실패 시 보관된 기존 쌍으로 되돌린다.
+3. Kubernetes 담당자는 B context를 확인하고 `jammy` namespace의 기존 `jammy-replayer-b-cert` Secret에서 `tls.crt`와 `tls.key`를 함께 갱신한다. 원본이 GitOps 관리 대상이면 승인된 원본에도 반영한다. 갱신 전에 기존 `tls.crt`와 `tls.key`를 권한을 제한한 별도 디렉터리에 보관하고, 새 인증서 발급은 빈 디렉터리에서 실행해 기존 파일을 덮어쓰지 않는다. 다음 정상 Job에서 AWS lease 읽기 성공을 확인한다. 기존 인증서가 유효하면 실패 시 보관된 기존 쌍으로 되돌린다.
 4. 같은 CA의 다른 인증서도 만료일을 점검한다. 이후 발급 대상은 `CN=archiver-a`, `CN=portal-publisher-a`, `CN=portal-publisher-b`이며 각각 별도 개인키와 Secret을 쓴다.
 
 ## 2. AWS 작업 준비
@@ -77,6 +77,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
   export AWS_DEFAULT_REGION=ap-northeast-2
   terraform -chdir=infra/aws init
   terraform -chdir=infra/aws plan -out=aws-ready.plan
+  terraform -chdir=infra/aws show aws-ready.plan   # 교체·삭제를 확인한 뒤에만 apply한다
   terraform -chdir=infra/aws apply aws-ready.plan
   ```
 - PR의 plan과 실제 작업 창의 plan에서 교체·삭제를 확인한다. 기능이 이미 활성화된 state라면 기본값으로 되돌아간 plan을 승인하지 않는다. `terraform apply`와 거점 반영은 각각 권한이 있는 운영자가 수행한다.
