@@ -172,6 +172,16 @@ def reconcile(record, raw_b, garage, b1_inventory=None, *, replay_manifest=None)
         "evidence": {"a_recovery": gate["evidence_ref"], "a_garage": snapshot["evidence_ref"],
                      "a_garage_observed_at": snapshot["observed_at"]},
     }
+    if snapshot.get("seal_keys") is not None:
+        seal_keys = snapshot["seal_keys"]
+        prefix = f"jammy-a/raw/profile=solar/dt={hour:%Y-%m-%d}/hour={hour:%H}/"
+        if (snapshot["seal"] != "verified" or not isinstance(seal_keys, dict)
+                or snapshot["seal_sha256"] not in seal_keys.values()
+                or any(not k.startswith(prefix)
+                       or not re.fullmatch(r"_SEALED-[A-Za-z0-9_-]+\.json", k.removeprefix(prefix))
+                       or not re.fullmatch(r"[a-f0-9]{64}", v) for k, v in seal_keys.items())):
+            raise ValueError("검증된 A 봉인 키와 해시가 필요합니다.")
+        result["a_seal_keys"] = seal_keys
     if replay_manifest is not None and step in {"prepare_initial_archive", "prepare_supplement"} and missing_batches:
         result["selected_replay"] = replay_selections(replay_manifest, source, batches, missing_batches)
     if b1_inventory is not None:

@@ -132,17 +132,30 @@ def open_a_db():
                            options="-c statement_timeout=8000 -c lock_timeout=1000")
 
 
-def lease_state(dynamo):
-    reply = dynamo.get_item(Key={"lease_id": "db-primary"}, ConsistentRead=True)
-    item = reply.get("Item")
-    now = int(datetime.now(timezone.utc).timestamp())
-    if not item or int(item["expires_at"]) <= now:
+def check_a_db(conn):
+    conn.execute("SET TRANSACTION READ ONLY")
+    primary, database, allowed = conn.execute(
+        "SELECT NOT pg_is_in_recovery(), current_database(), "
+        "NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication) "
+        "AND has_table_privilege('jammy.processed_batches', 'SELECT') "
+        "AND has_table_privilege('jammy.summary_1m', 'SELECT') "
+        "AND NOT has_table_privilege('jammy.processed_batches', 'INSERT, UPDATE, DELETE, TRUNCATE') "
+        "AND NOT has_table_privilege('jammy.summary_1m', 'INSERT, UPDATE, DELETE, TRUNCATE') "
+        "FROM pg_roles WHERE rolname = current_user"
+    ).fetchone()
+    if not allowed:
+        raise ValueError("The A database account is not the dedicated recovery reader")
+    return primary and database == "jammy"
+
+
+def fresh_lease(item):
+    if not item or int(item["expires_at"]) <= int(datetime.now(timezone.utc).timestamp()):
         raise ValueError("No fresh A lease record")
     return ("A" if item["holder"] == "jammy-a" else item["holder"], int(item["epoch"]))
 
 
-def a_ready(dynamo, kube):
-    before = lease_state(dynamo)
+def a_ready(lease, kube):
+    before = fresh_lease(lease())
     deployment = json.loads(subprocess.run(
         [*kube, "-n", "jammy", "get", "deployment", "jammy-platform-ingest-a1", "-o", "json",
          "--request-timeout=6s"], check=True, timeout=8, capture_output=True, text=True,
@@ -151,14 +164,11 @@ def a_ready(dynamo, kube):
     ready = (status.get("observedGeneration") == deployment["metadata"]["generation"]
              and status.get("readyReplicas", 0) >= 1 and status.get("availableReplicas", 0) >= 1)
     with open_a_db() as conn:
-        conn.execute("SET TRANSACTION READ ONLY")
-        writable, database = conn.execute(
-            "SELECT NOT pg_is_in_recovery() AND current_setting('default_transaction_read_only') = 'off', current_database()"
-        ).fetchone()
-    if lease_state(dynamo) != before:
+        primary = check_a_db(conn)
+    if fresh_lease(lease()) != before:
         raise ValueError("The lease changed while reading A readiness")
     return {"holder": before[0], "lease_epoch": before[1], "ingest_ready": ready,
-            "db_writable": writable and database == "jammy"}
+            "db_writable": primary}
 
 
 def dedupe(request):
@@ -171,7 +181,8 @@ def dedupe(request):
     if not ids or len(set(ids)) != len(ids) or any(allowed.get(item["batch_id"]) != item for item in batches):
         raise ValueError("Batch identity is outside the approved plan")
     with open_a_db() as conn:
-        conn.execute("SET TRANSACTION READ ONLY")
+        if not check_a_db(conn):
+            raise ValueError("A is not the selected primary database")
         rows = conn.execute(
             "SELECT batch_id, processed_at FROM jammy.processed_batches "
             "WHERE consumer = %s AND batch_id = ANY(%s)",
@@ -200,7 +211,7 @@ def read_b1_proof(request):
     from recovery_write import approved_plan
 
     plan = approved_plan(request)
-    markers = json.loads(private_file("JAMMY_RECOVERY_A_MARKERS"))
+    markers = request["marker_sha256"]
     checksum = sha256(json.dumps(markers, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     if checksum != request["seal_sha256"]:
         raise ValueError("B1 readback must use the verified recovery marker hashes")
@@ -209,15 +220,89 @@ def read_b1_proof(request):
     return b1_read(kube_command("JAMMY_RECOVERY_KUBECTL_B"), "recovery_b1.py", [], evidence)
 
 
+REPLAY_SECRET = "jammy-replayer-selected-nats"
+RUNTIME_NAMES = ("JAMMY_RECOVERY_KUBECTL_A", "JAMMY_RECOVERY_KUBECTL_B", "JAMMY_RECOVERY_A_DSN",
+                 "JAMMY_RECOVERY_RAW_MANIFEST", "JAMMY_RECOVERY_RAW_INVENTORY", "JAMMY_RECOVERY_RENDERER",
+                 "JAMMY_RECOVERY_HELM_ROOT", "JAMMY_RECOVERY_REPLAYER_IMAGE")
+
+
+def renderer_settings():
+    return {"renderer": os.environ["JAMMY_RECOVERY_RENDERER"], "helm_root": os.environ["JAMMY_RECOVERY_HELM_ROOT"],
+            "image": os.environ["JAMMY_RECOVERY_REPLAYER_IMAGE"], "nats_secret": REPLAY_SECRET}
+
+
+def mini_job(request, operation, site, *, dry=False):
+    from recovery_jobs import resources, roles_from_replay, run_job
+
+    kube = kube_command(f"JAMMY_RECOVERY_KUBECTL_{site.upper()}")
+    signer = roles_from_replay(request, renderer_settings()) if site == "b" and operation != "receipts" else None
+    return run_job(kube, resources(operation, site, request, signer), dry=dry)
+
+
+def publish_a(request, operation, *, dry=False):
+    from recovery_storage import private_file
+    from recovery_write import approved_plan
+
+    plan = approved_plan(request)
+    source = private_file("JAMMY_RECOVERY_RAW_INVENTORY").decode()
+    if sha256(source.encode()).hexdigest() != plan["result"]["sha256"]["raw_b_inventory"]:
+        raise ValueError("A publication input differs from the approved B inventory")
+    payload = {**request, "source_inventory": source}
+    if operation == "publish":
+        lease = aws_lease(request)
+        if fresh_lease(lease) != ("A", request["a_lease_epoch"]):
+            raise ValueError("A lease changed before the marker write")
+        now = int(datetime.now(timezone.utc).timestamp())
+        deadline = min(int(lease["expires_at"]), now + 50)
+        if deadline <= now + 5:
+            raise ValueError("A lease expires too soon for marker publication")
+        payload["publish_until"] = deadline
+    return mini_job(payload, operation, "a", dry=dry)
+
+
+def aws_lease(request):
+    profile = os.environ.get("JAMMY_RECOVERY_AWS_LEASE_PROFILE")
+    if not profile:
+        return mini_job(request, "lease", "b")
+    import boto3
+
+    table = boto3.Session(profile_name=profile, region_name=REGION).resource("dynamodb").Table("jammy-lease")
+    return table.get_item(Key={"lease_id": "db-primary"}, ConsistentRead=True)["Item"]
+
+
+def write_ready(request):
+    missing = [name for name in RUNTIME_NAMES if not os.environ.get(name)]
+    if missing:
+        return {"status": "blocked", "missing_configuration": missing}
+    from recovery_storage import private_file
+    from recovery_write import approved_plan
+
+    approved_plan(request)
+    for variable in ("JAMMY_RECOVERY_RAW_MANIFEST", "JAMMY_RECOVERY_RAW_INVENTORY", "JAMMY_RECOVERY_A_DSN"):
+        private_file(variable)
+    for site, objects in (
+        ("A", [("secret", "jammy-meter-s3"), ("configmap", "s3-main-ca")]),
+        ("B", [("secret", REPLAY_SECRET), ("secret", "jammy-replayer-b-cert"), ("secret", "jammy-replay-signing")]),
+    ):
+        kube = kube_command(f"JAMMY_RECOVERY_KUBECTL_{site}")
+        for resource, name in objects:
+            result = subprocess.run([*kube, "-n", "jammy", "get", resource, name, "-o", "name", "--request-timeout=6s"],
+                                    capture_output=True, timeout=8)
+            if result.returncode:
+                return {"status": "blocked", "missing_or_unreadable_ref": f"{site}:{resource}/{name}"}
+    with open_a_db() as conn:
+        if not check_a_db(conn):
+            return {"status": "blocked", "reason": "A database is not the primary"}
+    publish_a(request, "inspect", dry=True)
+    mini_job(request, "lease", "b", dry=True)
+    return {"status": "ready"}
+
+
 def main(argv):
     operation = argv[0]
     request = json.load(sys.stdin)
     if operation == "a_ready":
-        import boto3
-
-        kubectl = kube_command("JAMMY_RECOVERY_KUBECTL_A")
-        table = boto3.resource("dynamodb", region_name=REGION).Table("jammy-lease")
-        reply = a_ready(table, kubectl)
+        reply = a_ready(lambda: aws_lease(request), kube_command("JAMMY_RECOVERY_KUBECTL_A"))
     elif operation == "b_archive" and "JAMMY_RECOVERY_KUBECTL_B" in os.environ:
         reply = b1_read(kube_command("JAMMY_RECOVERY_KUBECTL_B"), "recovery_driver.py", ["b_archive"], request)
     elif operation == "b_archive":
@@ -235,13 +320,21 @@ def main(argv):
     elif operation == "verify_b1":
         reply = read_b1_proof(request)
     elif operation == "write_ready":
-        reply = {"status": "blocked", "reason": "A seal publication and B1 write-flow wiring are not active"}
+        reply = write_ready(request)
+    elif operation in {"inspect_seal", "seal"}:
+        reply = publish_a(request, "inspect" if operation == "inspect_seal" else "publish")
+    elif operation in {"record_plan", "record_receipt"}:
+        reply = mini_job(request, operation.removeprefix("record_"), "b")
+    elif operation == "replay":
+        from recovery_write import render_job, submit_job
+
+        reply = submit_job(kube_command("JAMMY_RECOVERY_KUBECTL_B"), render_job(request, **renderer_settings()))
     elif operation == "dedupe_ok":
         reply = dedupe(request)
     elif operation == "storage":
         from recovery_storage import read_storage
 
-        reply = read_storage(request, open_a_db)
+        reply = read_storage(request, open_a_db, mini_job, check_a_db)
     else:
         raise ValueError(f"{operation}: the approved production backend is not connected")
     print(json.dumps(reply, sort_keys=True))

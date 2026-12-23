@@ -4,7 +4,7 @@
 
 ## 실행 환경 연동 계약
 
-실행기는 로컬 연동 프로그램에 JSON을 표준 입력으로 주고 JSON 응답을 받는다. 호출마다 실행 파일 해시를 확인하며 셸을 사용하지 않는다. 요청에는 고정 계획과 SHA-256, epoch, 연동 프로그램 해시가 포함된다. 실제 운영 연동 프로그램은 이 PR에 포함돼 있지 않다.
+실행기는 로컬 연동 프로그램에 JSON을 표준 입력으로 주고 JSON 응답을 받는다. 호출마다 실행 파일 해시를 확인하며 셸을 사용하지 않는다. 요청에는 고정 계획과 SHA-256, epoch, 연동 프로그램 해시가 포함된다. 운영 연동 프로그램은 `recovery_driver.py`다.
 
 - `a_ready`: 현재 lease 보유자·epoch, ingest Ready, DB 쓰기 가능 상태.
 - `b_archive`: 독립 검증을 끝낸 B 봉인 여부. 조회 오류를 미봉인으로 해석하지 않는다.
@@ -27,12 +27,21 @@
 ## 쓰기 전후의 저장 대조와 Job 준비
 
 - `storage`는 원본 manifest 파일의 SHA-256을 승인 계획과 대조한다. A Garage의 같은 시간 `raw`·`raw-late`에서 manifest와 Parquet을 읽고, B의 기존 전용 JetStream KV 영수증 및 A DB `summary_1m`과 비교한다. 다른 본문, 중복 ID, 영수증 없이 생긴 행, 변경된 조회 목록은 중단 사유다.
-- 런타임에는 `JAMMY_RECOVERY_RAW_MANIFEST`, `JAMMY_RECOVERY_RECEIPTS_URL_FILE`의 소유자 전용 파일, `JAMMY_RECOVERY_GARAGE_READ_PROFILE`, `JAMMY_RECOVERY_GARAGE_CA`, 승인된 A 읽기 DSN을 사용한다. 계정 값은 소스에 저장하지 않는다.
+- 런타임에는 `JAMMY_RECOVERY_RAW_MANIFEST`, `JAMMY_RECOVERY_RAW_INVENTORY`, 승인된 `JAMMY_RECOVERY_A_DSN`의 소유자 전용 파일을 사용한다. 계정 값은 소스에 저장하지 않는다.
 - `recovery_write.py`는 기존 선택 렌더러로 첫 1배치와 이후 최대 120배치의 Job을 준비한다. 렌더 결과의 대상·epoch·이미지·Secret 참조·선택 배치를 검증한다. Job은 한 번만 생성하며 응답이 모호하면 저장본을 대조할 때까지 다시 보내지 않는다. S3 계획과 영수증은 계획마다 고정 키를 사용하고 조건부로 저장한다.
-- Job 제출과 S3 기록 함수는 모의 백엔드 검증 단계다. 운영 `apply`는 A 봉인과 B1 최종 읽기 등의 실제 쓰기 연결과 현장 승인 조건이 충족될 때까지 드라이버에서 쓰기 호출을 거부한다.
+- 운영 `apply`는 실제 실행 전 쓰기 연동과 현장 승인 조건을 확인한다.
 
 ## 운영 서버에서 쓰기 없이 확인
 
 - `check --epoch EPOCH --driver /path/to/recovery_driver.py`는 저장한 계획의 AWS B 봉인 조회를 다시 실행한다. B에 이미 완전하게 봉인돼 있으면 A를 조회하거나 쓰지 않는다. B가 미봉인인 경우 A lease·수신 앱·읽기 전용 DB 연결을 확인하고 쓰기 연동 상태도 출력한다. `--driver` 없이 실행하면 저장한 계획과 epoch만 확인한다.
 - `recovery_b1.py`는 B1 scheduler의 Garage 읽기 계정과 정산 입력 검증기를 사용한다. 검증한 B 원본 CSV와 기존 A 봉인·보충 봉인의 키별 해시를 받아 동일 시간의 Parquet 본문까지 비교한다. CSV 해시, 기존 봉인 해시, 설비별 정산 입력 승인, 이벤트 누락·중복 0을 확인하며 DB와 S3에는 쓰지 않는다.
-- 기본 운영 드라이버의 `write_ready`는 A 봉인 게시와 B1 확인 경로가 실제 실행 흐름에 배치될 때까지 쓰기를 막는다. 이 상태에서는 재주입 계획을 AWS에 남기거나 Job을 생성하지 않는다.
+- 기본 운영 드라이버의 `write_ready`가 미준비 상태이면 재주입 계획을 AWS에 남기거나 실제 전송 Job을 생성하지 않는다.
+
+## 승인 회차의 운영 쓰기 연결
+
+- 운영 실행기는 기존 B 전용 NATS Secret으로 전송 에이전트와 영수증 조회를 연결한다. AWS lease 조회와 기록은 B의 `jammy-replayer-b` 인증서를 Job 안에서 사용한다. /replayer-selected 이미지와 Helm 렌더러는 검증된 단계만 호출한다.
+- A Garage 원본·지연본 조회와 봉인 작업은 A `jammy-meter-s3`와 `s3-main-ca`를 참조하는 제한된 Job으로 실행한다. 소스와 Parquet을 대조하고 실제 B1 정산 포맷으로 검증한 뒤 최초 또는 설비별 보충 봉인을 조건부로 게시한다. 기존 봉인은 유지하며 같은 키의 서로 다른 내용은 거부한다.
+- 게시 전 lease가 같은 epoch인지 다시 조회하고, Job에서 해당 확인의 만료 전에만 새 마커를 쓴다. B1은 Job이 확인한 마커 해시로 원본 본문을 다시 대조한다. AWS 기록은 회차·계획별 고정 키의 조건부 생성과 본문 재조회 뒤에만 성공한다.
+- `write_ready`는 운영 환경 변수·필수 Secret/ConfigMap·A 전용 DB 조회 권한·해당 Job의 서버 dry-run을 확인한다. 현재 환경의 누락 조건을 반환하고, 검증되지 않으면 실행기는 Job이나 S3 본문을 쓰기 전에 멈춘다. 계량 Job은 기존과 같이 첫 1배치와 나머지 각각의 승인 키를 사용한다.
+
+- iMac 고정 실행 경로에서는 `check RECOVERY_ID EPOCH`로 확인하고, 승인된 경우 `apply RECOVERY_ID first|rest PLAN_SHA256`을 실행한다. 준비 파일은 버전 고정 실행기의 `deployment.json`, 같은 설치 폴더의 `a-reader.dsn`, 회차 폴더의 `raw-inventory.csv`와 `raw-manifest.jsonl`이다. 비밀이 담긴 파일은 소유자 전용으로 보관한다.
