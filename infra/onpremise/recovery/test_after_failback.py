@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 METHODS = runpy.run_path(str(Path(__file__).with_name("after-failback.py")))
+RELAY = runpy.run_path(str(Path(__file__).with_name("failback-relay.py")))
 CASE = "switchover-20261222-154707"
 
 
@@ -52,6 +53,10 @@ class FailbackTriggerTests(unittest.TestCase):
         (state / f"seal-evidence-{CASE}.json").write_text(json.dumps(self.record["b_seal"]["closure"]))
         subprocess.run(["bash", "-c", 'emit_recovery_check() {' + source + """
 STATE=$1
+HOME="$STATE/home"
+mkdir -p "$HOME/.local/share/jammy-recovery/current"
+touch "$HOME/.local/share/jammy-recovery/current/check"
+chmod 700 "$HOME/.local/share/jammy-recovery/current/check"
 SCRIPT_DIR=/fixture
 SEAL_PUBLISHED=1
 SEAL_WINDOW_UTC=2026-12-22T06:00:00Z
@@ -64,6 +69,35 @@ wait
         self.assertEqual(receipt["raw_b_retained_range"], [2100, 2489])
         self.assertEqual(receipt["b_seal"]["closure"]["final_seq"], 2489)
         self.assertEqual((state / "checker-call").read_text().splitlines()[-1], str(self.event))
+
+    def test_failback_relays_the_exact_receipt_when_checker_is_elsewhere(self):
+        script = Path(__file__).parents[1] / "postgresql/scripts/a-failback.sh"
+        source = script.read_text().split("emit_recovery_check() {", 1)[1].split("\nseal_from_stream() {", 1)[0]
+        state = self.event.parent
+        subprocess.run(["bash", "-c", 'emit_recovery_check() {' + source + """
+STATE=$1
+HOME="$STATE/home-without-checker"
+FAILBACK_EVENT_HOST=operator@cp-b2
+SEAL_PUBLISHED=0
+SEAL_WINDOW_UTC=2026-12-22T06:00:00Z
+timeout() { shift; "$@"; }
+ssh() { printf '%s\n' "$@" > "$STATE/relay-call"; cat > "$STATE/queued"; }
+emit_recovery_check "$2" 10 11
+""", "test", str(state), CASE], check=True, stdout=subprocess.DEVNULL)
+        self.assertIn("operator@cp-b2", (state / "relay-call").read_text().splitlines())
+        self.assertEqual((state / "queued").read_bytes(), self.event.read_bytes())
+
+    def test_relay_preserves_original_receipt_and_rejects_conflicts(self):
+        folder = self.event.parent / "relay"
+        folder.mkdir()
+        body = json.dumps(self.record).encode()
+        self.assertEqual(RELAY["publish"](folder, body), self.event.name)
+        self.assertEqual(RELAY["publish"](folder, body), self.event.name)
+        self.assertEqual(RELAY["read_receipt"](folder, self.event.name), body)
+        with self.assertRaises(ValueError):
+            RELAY["publish"](folder, body + b"\n")
+        with self.assertRaises(ValueError):
+            RELAY["read_receipt"](folder, "../outside.json")
 
     def test_published_b_is_checked_automatically_and_once(self):
         reply = {"recovery_id": CASE, "status": "verify_published_b_archive", "plan_sha256": "b" * 64,
