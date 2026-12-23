@@ -86,7 +86,8 @@ def evidence_summary(request, manifest_bytes, archive_rows, receipts, minute_row
         if key not in expected:
             continue
         seen[key] += 1
-        value = (utc(row["event_time"]), sha256(row["payload"]).hexdigest())
+        body = row["payload_sha256"] if "payload_sha256" in row else sha256(row["payload"]).hexdigest()
+        value = (utc(row["event_time"]), body)
         if value == expected[key]:
             exact.add(key)
         else:
@@ -180,26 +181,19 @@ async def read_receipts(source, sequences):
         await conn.close()
 
 
-def read_storage(request, open_db):
-    import boto3
-    from botocore.config import Config
-
+def read_storage(request, open_db, collect, validate_db):
     manifest = private_file("JAMMY_RECOVERY_RAW_MANIFEST")
     wanted, events_by_seq = selected_source(request, manifest)
     hour = utc(request["plan"]["hour_utc"] + ":00:00Z")
-    source = private_file("JAMMY_RECOVERY_RECEIPTS_URL_FILE").decode().strip()
-    receipts = asyncio.run(read_receipts(source, wanted))
-    storage = boto3.Session(profile_name=os.environ["JAMMY_RECOVERY_GARAGE_READ_PROFILE"]).client(
-        "s3", endpoint_url="https://10.11.11.5", region_name="garage",
-        verify=os.environ["JAMMY_RECOVERY_GARAGE_CA"], config=Config(connect_timeout=4, read_timeout=8),
-    )
-    identifiers = {i for events in events_by_seq.values() for i in events}
-    archived = list(archive_events(storage, hour, identifiers))
+    identifiers = sorted({i for events in events_by_seq.values() for i in events})
+    receipts = collect("receipts", "b", {**request, "sequences": list(wanted)})["receipts"]
+    archive = collect("archive", "a", {**request, "event_ids": identifiers})["events"]
     with open_db() as db:
-        db.execute("SET TRANSACTION READ ONLY")
+        if not validate_db(db):
+            raise Blocked("A is not the selected primary database")
         minute_rows = db.execute(
             "SELECT profile, routing_key, minute, count, sum FROM jammy.summary_1m "
             "WHERE profile = 'solar' AND minute >= %s AND minute < %s ORDER BY routing_key, minute",
             (hour, hour + timedelta(hours=1)),
         ).fetchall()
-    return evidence_summary(request, manifest, archived, receipts, minute_rows)
+    return evidence_summary(request, manifest, archive, {int(k): v for k, v in receipts.items()}, minute_rows)

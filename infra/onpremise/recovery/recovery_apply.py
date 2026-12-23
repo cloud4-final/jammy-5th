@@ -24,14 +24,23 @@ class Driver:
 
     def __init__(self, path):
         self.path = Path(path).resolve(strict=True)
-        self.identity = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.files = [self.path]
+        if self.path.name == "recovery_driver.py":
+            self.files.extend(self.path.with_name(name) for name in (
+                "recovery_apply.py", "recovery_b1.py", "recovery_jobs.py", "recovery_seal.py",
+                "recovery_storage.py", "recovery_write.py", "plan-archive-recovery.py"))
+        self.identity = self.checksum()
+
+    def checksum(self):
+        digests = [hashlib.sha256(file.read_bytes()).hexdigest() for file in self.files]
+        return digests[0] if len(digests) == 1 else hashlib.sha256("".join(digests).encode()).hexdigest()
 
     def call(self, operation, request):
-        if hashlib.sha256(self.path.read_bytes()).hexdigest() != self.identity:
+        if self.checksum() != self.identity:
             raise Blocked("운영 연동 프로그램이 실행 중 변경됐습니다.")
         try:
             result = subprocess.run([str(self.path), operation], input=json.dumps(request), text=True,
-                                    capture_output=True, timeout=180, check=True)
+                                    capture_output=True, timeout=300, check=True)
             reply = json.loads(result.stdout)
             if not isinstance(reply, dict):
                 raise ValueError()
@@ -166,7 +175,7 @@ class Recovery:
         if (result.get("status") != "verified" or result.get("old_seal_sha256", "") != original
                 or not SHA256.fullmatch(checksum)):
             raise Blocked("복구 결과 봉인이나 기존 봉인 보존을 확인할 수 없습니다.")
-        proof = self.call("verify_b1", seal_sha256=checksum)
+        proof = self.call("verify_b1", seal_sha256=checksum, marker_sha256=result.get("marker_sha256", {}))
         if (proof.get("status") != "b1_recovery_verified" or proof.get("seal_sha256") != checksum
                 or proof.get("events") != self.result["source_events"] or proof.get("duplicates") != 0):
             raise Blocked("B1 읽기 결과가 승인한 입력 범위·봉인과 일치하지 않습니다.")
@@ -178,7 +187,10 @@ class Recovery:
     def check_write_backend(self):
         readiness = self.call("write_ready")
         if readiness.get("status") != "ready":
-            raise Blocked("운영 재주입·봉인·B1 연동이 모두 준비된 뒤 실행하세요.")
+            missing = ", ".join(readiness.get("missing_configuration", []))
+            detail = missing or readiness.get("missing_or_unreadable_ref") or readiness.get("reason")
+            suffix = f" ({detail})" if detail else ""
+            raise Blocked("운영 재주입·봉인·B1 연동이 모두 준비된 뒤 실행하세요." + suffix)
 
     def apply(self, stage):
         if stage == "rest" and "first" not in self.state["completed"]:
@@ -187,7 +199,6 @@ class Recovery:
             self.gate()
             return "b1_recovery_verified"
         rows = selected_batches(self.result)
-        self.gate()
         if not self.state["completed"] and not self.state["inflight"]:
             archived = self.call("b_archive").get("status")
             if archived == "not_needed_b_sealed":
@@ -195,6 +206,7 @@ class Recovery:
             if archived != "verified_incomplete":
                 raise Blocked("AWS B 원본이 실제로 미봉인·일부 누락인 상태인지 검증하지 못했습니다.")
         self.check_write_backend()
+        self.gate()
         self.state["approvals"].setdefault(stage, datetime.now(timezone.utc).isoformat())
         save(self.path, self.state)
 

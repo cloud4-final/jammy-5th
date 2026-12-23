@@ -94,13 +94,16 @@ def check_live(value, digest, epoch, driver):
         return b_archive
     if result["status"] == "not_needed_b_sealed" or b_archive.get("status") != "verified_incomplete":
         raise ValueError("B archive proof was not confirmed.")
+    runtime = driver.call("write_ready", request)
+    if runtime.get("status") != "ready":
+        return {"status": "live_read_verified", "b_archive": b_archive["status"], "runtime": runtime}
     ready = driver.call("a_ready", request)
     if (ready.get("holder"), ready.get("lease_epoch"), ready.get("ingest_ready"), ready.get("db_writable")) != (
             "A", epoch, True, True
     ):
         raise ValueError("A lease, ingest or primary database does not match the recovery plan.")
     return {"status": "live_read_verified", "b_archive": b_archive["status"],
-            "runtime": driver.call("write_ready", request)["status"]}
+            "runtime": runtime}
 
 
 def main():
