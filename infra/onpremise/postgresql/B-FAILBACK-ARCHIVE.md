@@ -66,3 +66,9 @@ scripts/a-failback.sh seal-retry <복귀 ID>
 `B 봉인 재시도` 승인 뒤, 같은 실행기에서 B 수신기 원래 개수를 `seal-retry-ingest.restore`에 기록하고 일시적으로 0으로 줄인다. B 수신·보관 Pod 종료를 확인한 뒤 기존 검증기로 raw-b와 AWS를 다시 대조한다. 범위 또는 Flux가 바뀌면 게시를 보류한다. 실행 후 수신기 개수와 Ready를 원복한다. DB, lease, Flux 설정은 작업자가 별도 절차로 관리한다.
 
 연결이 끊겨 봉인 Job 종료나 A lease를 확인할 수 없으면 원복 상태 파일을 남겨 다음 실행을 막는다. B 입구를 다시 열기 전에 현재 A lease, Job 종료, 다른 운영 작업 여부를 확인한다. 파일에 기록된 원래 개수로 원복하고 `rollout status`를 확인한 뒤, 처리한 원복 기록으로 보관한다. B Flux는 원복이 끝난 다음 기존 절차로 재개한다.
+
+A 주 DB·앱 복귀 후 같은 A lease epoch가 확인되면 A 복귀 실행기는 작업 로그 폴더에
+`a-recovered-<복귀 ID>.json`을 남긴다. 같은 기기의 승인된 재주입 실행기가 있으면
+이 기록으로 읽기 점검을 자동 시작한다. 입력 또는 쓰기 경로 준비가 부족하면
+`automatic-check.json`의 상태를 확인한다. 실제 재주입은 별도 승인 뒤 수행한다.
+[읽기 점검과 실행기](../recovery/README.md#a-복귀-완료-후-읽기-점검)

@@ -1,0 +1,146 @@
+import json
+from pathlib import Path
+import runpy
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+METHODS = runpy.run_path(str(Path(__file__).with_name("after-failback.py")))
+CASE = "switchover-20261222-154707"
+
+
+class FailbackTriggerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        self.event = folder / f"a-recovered-{CASE}.json"
+        self.state = folder / "recovery"
+        self.installation = folder / "installed"
+        self.installation.mkdir()
+        self.checker = self.installation / "check"
+        self.checker.touch()
+        self.record = {
+            "schema_version": 1,
+            "event": "a_failback_complete",
+            "recovery_id": CASE,
+            "a_ready": True,
+            "completed_at_utc": "2026-12-22T06:54:00Z",
+            "a_lease_epoch": 11,
+            "b_lease_epoch": 10,
+            "b_seal_status": "published",
+            "raw_b_retained_range": [2100, 2489],
+            "b_seal": {"hour_utc": "2026-12-22T06:00:00Z", "closure": {
+                "failback_id": CASE, "lease_epoch": 10, "stream": "raw-b", "first_seq": 2158,
+                "final_seq": 2489, "stream_last_seq": 2489, "rows": 1328,
+                "event_ids_sha256": "a" * 64,
+            }},
+        }
+
+    def run_event(self):
+        self.event.write_text(json.dumps(self.record))
+        return METHODS["run"](self.event, self.state, self.installation)
+
+    def test_failback_emits_current_epoch_and_starts_the_checker(self):
+        script = Path(__file__).parents[1] / "postgresql/scripts/a-failback.sh"
+        source = script.read_text().split("emit_recovery_check() {", 1)[1].split("\nseal_from_stream() {", 1)[0]
+        state = self.event.parent
+        (state / f"seal-retry-{CASE}.json").write_text(json.dumps({
+            "id": CASE, "epoch": "10", "first": "2100", "last": "2489",
+        }))
+        (state / f"seal-evidence-{CASE}.json").write_text(json.dumps(self.record["b_seal"]["closure"]))
+        subprocess.run(["bash", "-c", 'emit_recovery_check() {' + source + """
+STATE=$1
+SCRIPT_DIR=/fixture
+SEAL_PUBLISHED=1
+SEAL_WINDOW_UTC=2026-12-22T06:00:00Z
+nohup() { printf '%s\n' "$@" > "$STATE/checker-call"; }
+emit_recovery_check "$2" 10 11
+wait
+""", "test", str(state), CASE], check=True, stdout=subprocess.DEVNULL)
+        receipt = json.loads(self.event.read_text())
+        self.assertEqual(receipt["a_lease_epoch"], 11)
+        self.assertEqual(receipt["raw_b_retained_range"], [2100, 2489])
+        self.assertEqual(receipt["b_seal"]["closure"]["final_seq"], 2489)
+        self.assertEqual((state / "checker-call").read_text().splitlines()[-1], str(self.event))
+
+    def test_published_b_is_checked_automatically_and_once(self):
+        reply = {"recovery_id": CASE, "status": "verify_published_b_archive", "plan_sha256": "b" * 64,
+                 "live": {"status": "not_needed_b_sealed"}, "production_writes": 0}
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps(reply))) as run:
+            report = self.run_event()
+            self.assertEqual(self.run_event(), report)
+        self.assertEqual(report["status"], "not_needed_b_sealed")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0], [str(self.checker), CASE, "11"])
+        plan = json.loads((self.state / CASE / "plan.json").read_text())
+        self.assertEqual(plan["sequence_range"], [2158, 2489])
+
+    def test_incomplete_archive_waits_for_verified_inputs(self):
+        self.record["b_seal_status"] = "incomplete"
+        with patch("subprocess.run") as check:
+            report = self.run_event()
+        self.assertEqual(report["status"], "waiting_for_verified_inputs")
+        check.assert_not_called()
+
+    def test_incomplete_archive_runs_existing_planner_then_check(self):
+        self.record["b_seal_status"] = "incomplete"
+        case_dir = self.state / CASE
+        case_dir.mkdir(parents=True)
+        record = {
+            "recovery_id": CASE, "hour_utc": "2026-12-22T06:00:00Z",
+            "raw_b_sequence_range": [2158, 2489], "a_recovery": {"lease_epoch": 11},
+        }
+        (case_dir / "record.json").write_text(json.dumps(record))
+        for name in ("raw-inventory.csv", "garage-inventory.csv", "raw-manifest.jsonl"):
+            (case_dir / name).touch()
+
+        def simulate(command, **kwargs):
+            if str(self.checker) != command[0]:
+                self.assertIn("plan", command)
+                self.assertIn("--replay-manifest", command)
+                (case_dir / "plan.json").write_text(json.dumps({
+                    "recovery_id": CASE, "sequence_range": [2158, 2489], "result": {"a_lease_epoch": 11}
+                }))
+                return subprocess.CompletedProcess(command, 0)
+            return subprocess.CompletedProcess(command, 0, json.dumps({
+                "recovery_id": CASE, "plan_sha256": "b" * 64, "status": "prepare_initial_archive",
+                "production_writes": 0, "live": {"status": "live_read_verified", "runtime": {"status": "ready"}},
+            }))
+
+        with patch("subprocess.run", side_effect=simulate) as run:
+            self.assertEqual(self.run_event()["status"], "live_read_verified")
+        self.assertEqual(run.call_args.args[0], [str(self.checker), CASE, "11"])
+
+    def test_read_only_success_keeps_missing_write_path_visible(self):
+        reply = {"recovery_id": CASE, "status": "prepare_initial_archive", "plan_sha256": "b" * 64,
+                 "live": {"status": "live_read_verified", "runtime": {"status": "blocked"}},
+                 "production_writes": 0}
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps(reply))):
+            result = self.run_event()
+        self.assertEqual(result["status"], "write_path_not_ready")
+        self.assertFalse(result["check_complete"])
+
+    def test_failed_a_return_cannot_trigger_check(self):
+        self.record["a_ready"] = False
+        with patch("subprocess.run") as check:
+            with self.assertRaises(ValueError):
+                self.run_event()
+        check.assert_not_called()
+
+    def test_wrong_case_proof_cannot_start_check(self):
+        self.record["b_seal"]["closure"]["failback_id"] = "other"
+        with patch("subprocess.run") as check:
+            self.assertEqual(self.run_event()["status"], "check_blocked")
+        check.assert_not_called()
+
+    def test_unverified_checker_response_does_not_complete(self):
+        reply = {"recovery_id": CASE, "status": "prepare_initial_archive", "plan_sha256": "b" * 64,
+                 "production_writes": 1}
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps(reply))):
+            self.assertEqual(self.run_event()["status"], "check_blocked")
+
+
+if __name__ == "__main__":
+    unittest.main()
