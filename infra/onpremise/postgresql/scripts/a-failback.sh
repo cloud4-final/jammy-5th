@@ -18,6 +18,7 @@ case "$MODE" in preflight|rejoin|switchover|flux-resume) ;; *) echo "사용: $0 
 A_DBS=(db-main db-a1 db-a2)
 B_APPS=(jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b jammy-platform-ingest-b jammy-platform-instruction-api)
 B_OFF="jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b"   # 복귀 뒤 0으로 두는 B 앱
+B_PUBLISHER=jammy-platform-portal-publisher
 PGDATA=/var/lib/postgresql/17/main
 AUTO=$PGDATA/postgresql.auto.conf
 BIN=/usr/lib/postgresql/17/bin
@@ -317,7 +318,8 @@ if [ "$MODE" = flux-resume ]; then
     END{for (k in need) if (!(k in cur)) bad=bad" "k"=없음"; print (bad==""?"없음":bad)}' "${asaved:-/dev/null}" - <<<"$acur")
   echo "A 필수 앱(${A_REQUIRED// /,}) 0개 또는 보관 개수와 다른 앱: $abad (기준 파일: ${asaved:-없음})"
   boff=$(kb get deploy jammy-platform-dispatcher jammy-platform-processor jammy-platform-archiver-b --no-headers -o custom-columns=R:.spec.replicas 2>/dev/null | awk '$1!=0{n++} END{print n+0}' || echo 조회실패)
-  echo "A 준비 안 된 앱: $notready, B에서 0이 아닌 dispatcher·processor·archiver-b: $boff"
+  publisher_status=$(kb get deploy "$B_PUBLISHER" --ignore-not-found -o jsonpath='{.spec.replicas}:{.status.replicas}' 2>/dev/null) || publisher_status=조회실패
+  echo "A 준비 안 된 앱: $notready, B에서 0이 아닌 dispatcher·processor·archiver-b: $boff, publisher: ${publisher_status:-없음}"
   for site in A B; do
     f="$FLUX_STATE/flux-suspended-$site.txt"
     echo "$site Flux: $([ $site = A ] && flux_summary kxa || flux_summary kxb), 스크립트가 멈춘 것: $( [ -s "$f" ] && sort -u "$f" | wc -l || echo 0)개"
@@ -326,6 +328,7 @@ if [ "$MODE" = flux-resume ]; then
   [ "$m" = f ] || ok=f
   for a in db_a1 db_a2 db_b2; do grep -q "$a=streaming" <<<"$reps" || ok=f; done
   [ "$notready" = 0 ] && [ "$boff" = 0 ] && [ "$abad" = 없음 ] || ok=f
+  case "$publisher_status" in ""|0:|0:0) ;; *) ok=f ;; esac
   if [ $DRY = 1 ]; then
     plan "위 확인이 모두 맞으면 승인 'Flux 재개' 뒤 목록의 HelmRelease → Kustomization 순서로 다시 켜고, 재개 뒤 새로 적용된 Ready만 인정 (하나라도 실패하면 종료 코드 1) (지금 판정: $([ $ok = t ] && echo 통과 || echo 불통과))"
     echo; echo "미리보기 끝. 바뀐 것 없음. 기록: $LOG"; exit 0
@@ -473,8 +476,8 @@ if [ $DRY = 1 ]; then
   plan "B 입구 닫기: ingest-b 0, Pod 0개 확인 (최대 60초)"
   plan "raw-b processor 남은 것 0 확인 (최대 60초). 0이 아니면 lease 전환 안 하고 ingest-b 원래대로"
   plan "B 마지막 시간 봉인 ($SEAL_OWNER, $SEAL_PROFILE): 보관 대기 0 → archiver-b 끄기 → raw-b/AWS 회차별 대조 → archiver seal. 실패하면 '봉인 미완료'로 남기고 계속"
-  plan "lease 전환: holder B→A, epoch $L_EPOCH→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
-  plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인"
+  plan "lease 전환: holder B→A, epoch ${L_EPOCH}→+1, 만료 상태로 전환(A 앱 기동 후 dispatcher 갱신으로 유효화) (A dispatcher·processor 0개 유지, B는 갱신 실패로 fence)"
+  plan "B fence 확인 후 B 앱(${B_APPS[*]}) 개수 보관, 0으로, Pod 0개 확인. publisher가 있으면 0으로 줄이고 Pod 0개 확인 (실패 시 경고 후 계속)"
   plan "db-b2 정상 종료, db-main이 종료 체크포인트까지 WAL을 재생했는지 확인"
   plan "승격 직전 A 만료 lease·이번 epoch, A/B 앱 Pod 0개와 B 종료 증거를 다시 확인"
   plan "db-main 승격"
@@ -557,6 +560,12 @@ echo "B fence: $fz (true면 B 쓰기 멈춤 확인, 아니어도 다음 단계�
 step "3 B 앱 0"
 [ -s "$STATE/b-replicas.txt" ] || kb get deploy "${B_APPS[@]}" --no-headers -o custom-columns=N:.metadata.name,R:.spec.replicas > "$STATE/b-replicas.txt"
 kb scale deploy "${B_APPS[@]}" --replicas=0 >/dev/null || die "B 앱 0으로 줄이기 실패 (cp-b2 접속 확인). lease는 A, A 앱은 0이라 새 지시는 SQS에서 대기"
+publisher=$(kb get deploy "$B_PUBLISHER" --ignore-not-found -o name) || echo "경고: B portal-publisher 조회 실패. A 복귀 계속"
+if [ -n "$publisher" ]; then
+  if ! { kb scale "$publisher" --replicas=0 >/dev/null && (wait_zero kb "$B_PUBLISHER-" "B portal-publisher") >/dev/null; }; then
+    echo "경고: B portal-publisher를 0으로 줄이지 못함. A 복귀 계속. 복귀 뒤 직접 확인"
+  fi
+fi
 wait_zero kb "$B_CORE" "B 앱"
 echo "B 앱 모두 0 (Pod 0개 확인)"
 

@@ -159,3 +159,5 @@ A 거점이 통째로 죽었을 때 `scripts/b2-promote.sh`로 db-b2를 주 DB�
 - 앱은 끄지 않습니다. 바뀐 주 DB로 스스로 붙습니다.
 - 기록: `~/dr-evidence/main-return/`
 - 실제 실행은 재해복구 5탭 2차 시험 때 처음 합니다 (12/14은 미리보기만 확인).
+
+B에 AWS 단독 portal-publisher Deployment가 있으면 승격 시 기동하고 A 복귀 시 0으로 줄인다. AWS 선행 조건은 [인수 runbook](../../../docs/aws-ready.md)을 따른다.

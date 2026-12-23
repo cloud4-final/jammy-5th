@@ -96,3 +96,16 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
 2. 활성화 전에 격리 JetStream에서 secondary 한도 4 KiB와 잘못된 AWS credential로 테스트한다. 포화 전 primary ACK, 포화 뒤 ACK 정지, credential 복구 후 drain과 ACK 재개를 확인한다. stream을 생성할 수 없어 기동이 막히는 경우도 시험한다.
 3. 운영 JetStream에서 stream별 replica·예약량을 확인한다. 3 replica의 256 MiB 예약과 backlog age/count 경보를 준비하고 승인된 창에서 A SOPS values를 적용한다. `jammy-hybrid-files-2026`의 `jammy-meter/jammy-a/`와 `storageClass: DEEP_ARCHIVE`를 지정한다. `jammy_archiver_secondary_uploads{result="ok"}`, `jammy_archiver_secondary_backlog_messages`와 객체 SHA-256 metadata를 manifest와 대조한다.
 4. 롤백은 SOPS에서 secondary를 비활성화하고 primary ACK를 확인한다. 기존 secondary stream을 보존하고 마지막 성공 객체 및 manifest를 기준으로 누락 구간을 재복제한다.
+
+## 5. B 게시자와 repo3 복구 시험
+
+1. B 게시자 선행 조건은 §6을 따른다. B의 AWS 단독 Deployment를 평시 0으로 둔다. 승격 때 `b2-promote.sh`가 해당 Deployment가 있으면 1로 올린다. 게시자가 준비되지 않아도 DB 승격과 지시 경로 확인은 이어진다. A 복귀 때 `a-failback.sh switchover`가 B 게시자를 명시적으로 0으로 내린 뒤 Pod가 없어졌는지 확인한다. `flux-resume` 전에도 0 상태를 확인한다.
+2. repo3 `s3://jammy-hybrid-backup-2026/pgbackrest/jammy/`의 복원 크기, 서울 리전 Spot 서비스 연결 역할과 가용량, SSM `/jammy/pgbackrest/cipher-pass` 존재를 확인한다. 사용자 관리 KMS 키로 암호화했으면 해당 ARN과 key policy를 준비한다. 암호 값은 작업 기록에 출력하지 않는다.
+3. `restore_test_enabled=true` 및 충분한 `restore_test_volume_gib`로 인프라만 반영한다. `restore_test_schedule_enabled=false`를 유지한다. `terraform output -json restore_test_launch_template`의 ID와 숫자 version으로 같은 AWS 계정에서 격리 EC2를 1회 실행한다. Scheduler 인증과 Spot 실행을 별도로 검증하려면 같은 schedule group·role·고정 version을 사용하는 일회성 Scheduler를 만든다.
+   ```sh
+   read -r LT_ID LT_VERSION < <(terraform -chdir=infra/aws output -json restore_test_launch_template | jq -r '"\(.id) \(.version)"')
+   aws ec2 run-instances --region ap-northeast-2 --count 1 \
+     --launch-template "LaunchTemplateId=$LT_ID,Version=$LT_VERSION"
+   ```
+4. CloudWatch Logs `/jammy/jammy-repo3-restore-test`에서 `stage=complete exit=0`과 복원 데이터 lag, Slack의 결과 카드, EC2 terminated 상태와 EBS 삭제를 확인한다. Scheduler의 `TargetErrorCount`는 Spot 용량 부족 등 시작 전 실패를 경보한다. 부팅이 완료되지 않은 실행은 EC2 콘솔 로그와 watchdog 기록으로 확인한다. OS 종료 타이머는 60분이며 watchdog이 5분 주기로 초과 인스턴스를 종료한다. 월별 로그·알림의 누락은 운영자가 대조한다.
+5. 일회 검증 뒤에만 `restore_test_schedule_enabled=true`를 적용한다. 매월 1일 03:00 KST 실행이다. 롤백은 우선 schedule을 끄고 시험 인스턴스와 디스크 종료를 확인한 뒤 필요한 경우 `restore_test_enabled=false`를 적용한다. 로그 보존이 필요하면 제거 전 내보낸다.

@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive AWS_DEFAULT_REGION=ap-northeast-2 AWS_PAGER=""
+export PATH="$PATH:/snap/bin"
+stage=boot
+instance_id=unknown
+
+finish() {
+  result=$?
+  trap - EXIT
+  set +e
+  summary="pgBackRest repo3 instance=$instance_id stage=$stage exit=$result"
+  if [[ -s /var/lib/prometheus/node-exporter/jammy_restore_test_repo3.prom ]]; then
+    lag=$(awk '/^jammy_restore_test_data_lag_seconds\{/{print $2}' /var/lib/prometheus/node-exporter/jammy_restore_test_repo3.prom)
+    summary="$summary data_lag_seconds=$lag"
+  fi
+  printf '%s\n' "$summary"
+  aws logs create-log-stream --log-group-name '${log_group}' --log-stream-name "$instance_id"
+  aws logs put-log-events --log-group-name '${log_group}' --log-stream-name "$instance_id" \
+    --log-events "$(printf '[{"timestamp":%s000,"message":"%s"}]' "$(date +%s)" "$summary")"
+  aws sns publish --topic-arn '${topic_arn}' \
+    --message "$(printf '{"version":"1.0","source":"custom","content":{"description":"%s"}}' "$summary")"
+  shutdown -P now
+}
+
+shutdown -P +60
+trap finish EXIT
+token=$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' http://169.254.169.254/latest/api/token)
+instance_id=$(curl -fsS -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
+stage=awscli
+snap wait system seed.loaded
+snap install aws-cli --classic
+stage=packages
+apt-get update -qq
+apt-get install -qy ca-certificates curl
+install -d /usr/share/postgresql-common/pgdg
+curl -fsS https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+. /etc/os-release
+printf 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' "$VERSION_CODENAME" > /etc/apt/sources.list.d/pgdg.list
+apt-get update -qq
+apt-get install -qy postgresql-17 pgbackrest
+systemctl stop postgresql
+install -d -o postgres -g postgres -m 750 /etc/pgbackrest
+install -d /var/lib/prometheus/node-exporter
+stage=configure
+umask 027
+cipher=$(aws ssm get-parameter --name '${cipher_param}' --with-decryption --query Parameter.Value --output text)
+if [[ -z "$cipher" || "$cipher" == *$'\n'* ]]; then
+  exit 1
+fi
+cat > /etc/pgbackrest/pgbackrest.conf <<CONFIG
+[global]
+repo3-type=s3
+repo3-s3-endpoint=s3.ap-northeast-2.amazonaws.com
+repo3-s3-region=ap-northeast-2
+repo3-s3-bucket=${bucket}
+repo3-s3-key-type=auto
+repo3-path=/pgbackrest/jammy
+repo3-cipher-type=aes-256-cbc
+repo3-cipher-pass=$cipher
+
+[jammy]
+pg1-path=/var/lib/postgresql/17/main
+CONFIG
+unset cipher
+chown root:postgres /etc/pgbackrest/pgbackrest.conf
+base64 -d > /usr/local/sbin/pgbr-restore-test.sh <<'RESTORE_SCRIPT'
+${restore_script}
+RESTORE_SCRIPT
+chmod 750 /usr/local/sbin/pgbr-restore-test.sh
+stage=restore
+timeout -k 30s 50m /usr/local/sbin/pgbr-restore-test.sh 3
+stage=complete

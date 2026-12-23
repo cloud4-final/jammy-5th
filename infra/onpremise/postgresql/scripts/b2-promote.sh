@@ -146,10 +146,11 @@ if [ $DRY = 1 ]; then
   plan "사람 승인: 'B로 승격' 입력"
   plan "B Flux 멈춤(Kustomization·HelmRelease)과 이미 시작된 적용이 끝날 때까지 기다림(최대 5분, 못 멈추거나 안 끝나면 여기서 멈춤), A Flux는 닿으면 멈춤"
   plan "안전 점검 도구 (${SAFETY_TOOL:-아직 연결 안 됨, 건너뜀})"
-  plan "lease 인수: holder A→B, epoch $L_EPOCH→$((L_EPOCH + 1)) (operator MFA)"
+  plan "lease 인수: holder A→B, epoch ${L_EPOCH}→$((L_EPOCH + 1)) (operator MFA)"
   plan "db-b2 승격(pg_promote), 쓰기 확인, 복제 설정 지우기"
   plan "AWS로 WAL 보내기 검사(pgbackrest check), 새 전체 백업 시작"
   plan "dispatcher·processor·archiver-b 0→1, ingest-b·instruction-api 다시 시작, 앱 4개 준비 기다림 (archiver-b는 실패해도 '보관 미완료'로 진행)"
+  plan "B portal-publisher가 있으면 1개로 올리고 준비 확인 (실패 시 경고)"
   plan "지시 API 응답 확인 ($B_API, 서명 없이 401이면 정상)"
   echo; echo "미리보기 끝. 바뀐 것 없음. 기록: $LOG"; exit 0
 fi
@@ -206,6 +207,18 @@ if kc rollout status deploy/jammy-platform-archiver-b --timeout=180s; then
 else
   ARCHIVE="보관 미완료 (archiver-b 준비 안 됨, 계량은 raw-b에 쌓임. 나중에 확인)"
   echo "경고: $ARCHIVE"
+fi
+
+if publisher=$(kc get deploy jammy-platform-portal-publisher --ignore-not-found -o name); then
+  if [ -z "$publisher" ]; then
+    echo "B portal-publisher Deployment 없음, 건너뜀"
+  elif kc scale "$publisher" --replicas=1 && kc rollout status "$publisher" --timeout=180s; then
+    echo "B portal-publisher 준비됨"
+  else
+    echo "경고: B portal-publisher 준비 실패. 승격 계속"
+  fi
+else
+  echo "경고: B portal-publisher 조회 실패. 승격 계속"
 fi
 
 step "6 지시 API 확인"
