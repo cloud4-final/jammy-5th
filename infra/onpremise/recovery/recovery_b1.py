@@ -13,6 +13,14 @@ from types import SimpleNamespace
 SHA256 = re.compile(r"[a-f0-9]{64}")
 SEAL_NAME = re.compile(r"_SEALED-[A-Za-z0-9_-]+\.json")
 SUPPLEMENT_NAME = re.compile(r"_SUPPLEMENT-[A-Za-z0-9_-]+\.json")
+METERING_PROFILES = frozenset(("solar", "ess", "datacenter"))
+
+
+def metering_profile(row):
+    profile = row.get("profile", "solar")
+    if not isinstance(profile, str) or profile not in METERING_PROFILES:
+        raise ValueError("Unknown recovery metering profile")
+    return profile
 
 
 def timestamp(value):
@@ -33,10 +41,13 @@ def source_events(plan, inventory):
         if not key or key in observed or not SHA256.fullmatch(body) or stamp.replace(
                 minute=0, second=0, microsecond=0) != start:
             raise ValueError("Invalid or repeated source event")
-        observed[key] = (stamp, body)
+        observed[key] = (metering_profile(row), stamp, body)
     if not observed or len(observed) != result["source_events"]:
         raise ValueError("B1 proof must cover the entire approved source")
-    return observed
+    solar = {key: (stamp, body) for key, (profile, stamp, body) in observed.items() if profile == "solar"}
+    if not solar:
+        raise ValueError("B1 settlement proof has no solar events")
+    return solar
 
 
 def verify_b1(plan, inventory, marker_hashes, read, parse_settlement, parquet_rows):
@@ -72,7 +83,8 @@ def verify_b1(plan, inventory, marker_hashes, read, parse_settlement, parquet_ro
     existing = plan["result"]["sha256"].get("a_seal")
     if existing is not None and existing not in base.values():
         raise ValueError("The original A seal is missing from the B1 evidence")
-    if existing is not None and not by_asset:
+    needs_solar_supplement = plan["result"].get("missing_solar_event_ids", True)
+    if existing is not None and needs_solar_supplement and not by_asset:
         raise ValueError("A correction requires a B1 supplement")
 
     cache = {}

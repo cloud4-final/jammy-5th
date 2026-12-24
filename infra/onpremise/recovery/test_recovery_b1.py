@@ -35,6 +35,18 @@ class B1ProofTest(unittest.TestCase):
         proof = self.verified()
         self.assertEqual((proof["events"], proof["duplicates"], proof["production_writes"]), (1, 0, 0))
 
+    def test_mixed_inventory_keeps_settlement_scoped_to_solar(self):
+        header, solar = INVENTORY.splitlines()
+        inventory = (header + ",profile\n" + solar + ",solar\n"
+                     + solar.replace("event-1", "event-ess") + ",ess\n"
+                     + solar.replace("event-1", "event-dc") + ",datacenter\n")
+        result = self.plan["result"]
+        result["source_events"] = 3
+        result["sha256"]["raw_b_inventory"] = sha256(inventory.encode()).hexdigest()
+        proof = verify_b1(self.plan, inventory, self.keys, lambda key, limit: self.data[key],
+                          lambda *_: ([(WHEN, 10)], self.keys, {FILE: {}}), lambda _: self.rows)
+        self.assertEqual(proof["events"], 1)
+
     def test_body_drift_and_repeated_events_are_rejected(self):
         self.rows = [{**self.rows[0], "payload": b"different"}]
         with self.assertRaisesRegex(ValueError, "different body"):

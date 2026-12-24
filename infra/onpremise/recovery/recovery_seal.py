@@ -105,8 +105,15 @@ def marker_plan(plan, inventory, listing, read, rows, now):
     base = {key: sha256(read(key, MARKER_LIMIT)).hexdigest() for key in listing
             if key.startswith(raw) and key != candidate and SEAL_NAME.fullmatch(key.removeprefix(raw))}
     expected = source_events(plan, inventory)
-    missing = set(result["missing_event_ids"])
-    if not missing or not missing <= expected.keys():
+    approved_missing = set(result["missing_event_ids"])
+    missing = approved_missing & expected.keys()
+    if result.get("source_profiles") is None and missing != approved_missing:
+        raise ValueError("The solar recovery input differs from the approved source")
+    if result.get("source_profiles") is not None and missing != set(result["missing_solar_event_ids"]):
+        raise ValueError("The solar recovery subset differs from the approved plan")
+    if action == "prepare_supplement" and not missing and base == result.get("a_seal_keys") and existing in base.values():
+        return base, {}
+    if not missing:
         raise ValueError("A correction requires exact missing event IDs")
     if action == "prepare_initial_archive":
         if existing is not None or missing != expected.keys() or any(key.startswith(late) for key in listing):
@@ -216,9 +223,10 @@ def main():
         if not ids or not ids <= set(plan["result"]["missing_event_ids"]):
             raise ValueError("A storage comparison is outside the approved missing event set")
         hour = timestamp(plan["hour_utc"] + ":00:00Z")
-        result = {"events": [{"event_id": row["event_id"], "event_time": timestamp(row["event_time"]).isoformat(),
+        result = {"events": [{"event_id": row["event_id"], "profile": row["profile"],
+                              "event_time": timestamp(row["event_time"]).isoformat(),
                               "payload_sha256": sha256(row["payload"]).hexdigest()}
-                             for row in archive_events(storage, hour, ids)]}
+                             for row in archive_events(storage, hour, ids, request.get("profiles", ("solar",)))]}
         print(json.dumps(result, sort_keys=True))
         return
     deadline = request["publish_until"] if sys.argv[1] == "publish" else None

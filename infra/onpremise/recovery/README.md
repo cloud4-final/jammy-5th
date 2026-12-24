@@ -78,6 +78,10 @@ Kubernetes 연결과 함께 명령 종료 시 통로를 닫는다.
   `record.json`, `raw-inventory.csv`, `garage-inventory.csv`, `raw-manifest.jsonl`로
   기존 대조 도구가 계획을 만든다. 입력이 준비되지 않았으면 `waiting_for_verified_inputs`를
   보존한다. 증거가 들어온 뒤 같은 이벤트로 다시 확인할 수 있다.
+- ESS·데이터센터 혼합 회차는 JSONL 원본과 양쪽 CSV의 이벤트에 `profile`을 넣는다.
+  기존 태양광 기록의 열은 생략할 수 있다. 대조기는 섞인 유형을 분리해 B AWS 봉인과
+  A Garage 및 DB를 읽으며, B1 정산은 승인된 태양광 범위만 대조한다.
+  송신 활성화 전 실제 복귀 실행기가 이 입력을 만들고, 새 유형의 보관 증거를 읽을 수 있는지 확인한다.
 - 결과는 `~/jammy-recovery/<복귀 ID>/automatic-check.json`에 저장한다. 같은 회차의
   완료된 읽기 확인은 기록을 재사용한다. epoch·회차·B 범위가 다르면 보류한다.
   운영 쓰기는 기존 `apply first`와 `apply rest` 단계에서 각각 승인한다.
