@@ -13,6 +13,9 @@ import pyarrow.parquet as pq
 SPEC = spec_from_file_location("seal_provider", Path(__file__).with_name("collect-b-seal-proof.py"))
 provider = module_from_spec(SPEC)
 SPEC.loader.exec_module(provider)
+CHECK = spec_from_file_location("seal_check", Path(__file__).with_name("check-jetstream-seal-proof.py"))
+check = module_from_spec(CHECK)
+CHECK.loader.exec_module(check)
 HOUR = datetime(2026, 12, 22, 6, tzinfo=timezone.utc)
 PREFIX = "jammy-meter/jammy-b/raw/profile=solar/dt=2026-12-22/hour=06/"
 OWNER = "ingest-b"
@@ -112,6 +115,47 @@ class SealProviderTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "range, event set"):
             provider.aws_scope(backend, prefix, OWNER, HOUR, 2158, 2160, facts,
                                wanted_positions={2158, 2159, 2160}, profile="ess")
+
+    def test_mixed_provider_and_checker_bind_all_profiles_to_the_same_closeout(self):
+        gone = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        instant = HOUR + timedelta(seconds=1)
+        by_profile = {"solar": [10, 11, 12], "ess": [10], "datacenter": [10, 12]}
+        blobs, events_by_seq = {}, {seq: [] for seq in (10, 11, 12)}
+        for profile, sequences in by_profile.items():
+            event_ids = [f"{profile}-{seq}" for seq in sequences]
+            payloads = [f"sample {identifier}".encode() for identifier in event_ids]
+            for identifier, seq, payload in zip(event_ids, sequences, payloads):
+                events_by_seq[seq].append({
+                    "event_id": identifier, "event_time": instant.isoformat(),
+                    "owner": OWNER, "profile": profile, "payload_sha256": hashlib.sha256(payload).hexdigest(),
+                })
+            table = pa.table({"event_id": event_ids, "event_time": [instant] * len(sequences),
+                              "ingest_id": [OWNER] * len(sequences), "profile": [profile] * len(sequences),
+                              "payload": payloads})
+            output = io.BytesIO()
+            pq.write_table(table, output)
+            data = output.getvalue()
+            prefix = PREFIX.replace("profile=solar", f"profile={profile}")
+            key = f"{prefix}{OWNER}-{sequences[0]}-{sequences[-1]}"
+            blobs[key + ".parquet"] = data
+            manifest = {"source": "jetstream", "stream": "raw-b", "partition_name": None,
+                        "first_seq": sequences[0], "last_seq": sequences[-1],
+                        "sequence_ranges": [[seq, seq] for seq in sequences], "rows": len(sequences),
+                        "min_event_time": instant.isoformat(), "max_event_time": instant.isoformat(),
+                        "sha256": hashlib.sha256(data).hexdigest()}
+            blobs[key + ".manifest.json"] = json.dumps(manifest).encode()
+        index = {"stream": "raw-b", "first_seq": 10, "last_seq": 12,
+                 "observed_at_utc": datetime.now(timezone.utc).isoformat(),
+                 "messages": [{"seq": seq, "events": events} for seq, events in events_by_seq.items()]}
+        reports = provider.profile_reports(index, Archive(blobs), 10, 12, gone, OWNER, "run-sample", 8)
+        proof = check.closure_set(reports, "run-sample", 8, gone, OWNER, "all", 10, 12)
+        self.assertEqual(proof["hour"], "2026-12-22T06:00:00Z")
+        self.assertEqual(proof["closures_by_profile"]["ess"]["final_seq"], 10)
+        self.assertEqual(proof["closures_by_profile"]["ess"]["stream_last_seq"], 12)
+        self.assertEqual(proof["closures_by_profile"]["datacenter"]["rows"], 2)
+        reports["profiles"]["ess"]["closeout"]["lease_epoch"] = 9
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            check.closure_set(reports, "run-sample", 8, gone, OWNER, "all", 10, 12)
 
     def test_mixed_source_receives_all_profiles_even_when_final_batch_lacks_ess(self):
         index = {"stream": "raw-b", "first_seq": 1, "last_seq": 3,
