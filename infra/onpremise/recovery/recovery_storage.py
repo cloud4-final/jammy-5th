@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 
 from recovery_apply import Blocked, SHA256, selected_batches
+from recovery_b1 import METERING_PROFILES, metering_profile
 from recovery_write import approved_plan
 
 
@@ -58,7 +59,7 @@ def selected_source(request, manifest_bytes):
             if not identifier or identifier in all_ids or not SHA256.fullmatch(value):
                 raise Blocked("The source event IDs or payload digests are invalid")
             all_ids.add(identifier)
-            event_map[identifier] = (utc(event["event_time_utc"]), value)
+            event_map[identifier] = (metering_profile(event), utc(event["event_time_utc"]), value)
         actual[seq] = event_map
     if actual.keys() != wanted.keys():
         raise Blocked("Approved batch evidence is missing from the source manifest")
@@ -87,7 +88,7 @@ def evidence_summary(request, manifest_bytes, archive_rows, receipts, minute_row
             continue
         seen[key] += 1
         body = row["payload_sha256"] if "payload_sha256" in row else sha256(row["payload"]).hexdigest()
-        value = (utc(row["event_time"]), body)
+        value = (metering_profile(row), utc(row["event_time"]), body)
         if value == expected[key]:
             exact.add(key)
         else:
@@ -133,11 +134,18 @@ def garage_object(s3, key, etag, maximum):
     return data
 
 
-def archive_events(s3, hour, identifiers):
+def archive_events(s3, hour, identifiers, profiles=("solar",)):
     from pyarrow.parquet import read_table
 
+    if not profiles or not set(profiles) <= METERING_PROFILES:
+        raise Blocked("A Garage recovery profiles are invalid")
+    for profile in profiles:
+        yield from archive_profile_events(s3, hour, identifiers, profile, read_table)
+
+
+def archive_profile_events(s3, hour, identifiers, profile, read_table):
     for base in ("raw", "raw-late"):
-        prefix = f"jammy-a/{base}/profile=solar/dt={hour:%Y-%m-%d}/hour={hour:%H}/"
+        prefix = f"jammy-a/{base}/profile={profile}/dt={hour:%Y-%m-%d}/hour={hour:%H}/"
         listed = archive_listing(s3, prefix)
         for key in sorted(f for f in listed if f.endswith(".parquet")):
             proof = key.removesuffix(".parquet") + ".manifest.json"
@@ -147,11 +155,13 @@ def archive_events(s3, hour, identifiers):
             blob = garage_object(s3, key, listed[key], 64 * 1024 * 1024)
             if sha256(blob).hexdigest() != meta["sha256"]:
                 raise Blocked("An A Garage Parquet SHA-256 does not match its manifest")
-            table = read_table(BytesIO(blob), columns=["event_id", "event_time", "payload"])
+            table = read_table(BytesIO(blob), columns=["event_id", "event_time", "payload", "profile"])
             if table.num_rows != meta["rows"]:
                 raise Blocked("An A Garage Parquet row count does not match its manifest")
             for row in table.to_pylist():
                 if row["event_id"] in identifiers:
+                    if row["profile"] != profile:
+                        raise Blocked("An A Garage event is stored under the wrong profile")
                     yield row
         if archive_listing(s3, prefix) != listed:
             raise Blocked("The A Garage partition changed during verification")
@@ -186,14 +196,15 @@ def read_storage(request, open_db, collect, validate_db):
     wanted, events_by_seq = selected_source(request, manifest)
     hour = utc(request["plan"]["hour_utc"] + ":00:00Z")
     identifiers = sorted({i for events in events_by_seq.values() for i in events})
+    profiles = sorted({profile for events in events_by_seq.values() for profile, _, _ in events.values()})
     receipts = collect("receipts", "b", {**request, "sequences": list(wanted)})["receipts"]
-    archive = collect("archive", "a", {**request, "event_ids": identifiers})["events"]
+    archive = collect("archive", "a", {**request, "event_ids": identifiers, "profiles": profiles})["events"]
     with open_db() as db:
         if not validate_db(db):
             raise Blocked("A is not the selected primary database")
         minute_rows = db.execute(
             "SELECT profile, routing_key, minute, count, sum FROM jammy.summary_1m "
-            "WHERE profile = 'solar' AND minute >= %s AND minute < %s ORDER BY routing_key, minute",
-            (hour, hour + timedelta(hours=1)),
+            "WHERE profile = ANY(%s) AND minute >= %s AND minute < %s ORDER BY profile, routing_key, minute",
+            (profiles, hour, hour + timedelta(hours=1)),
         ).fetchall()
     return evidence_summary(request, manifest, archive, {int(k): v for k, v in receipts.items()}, minute_rows)

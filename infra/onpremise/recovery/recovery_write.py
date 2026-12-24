@@ -148,7 +148,7 @@ def record_recovery(client, kind, request, put=None):
     if kind == "receipt":
         proof = request["proof"]
         if (proof.get("status") != "b1_recovery_verified" or proof.get("duplicates") != 0
-                or proof.get("events") != result["source_events"] or not SHA256.fullmatch(proof.get("seal_sha256", ""))):
+                or proof.get("events") != result.get("source_profiles", {}).get("solar", {}).get("rows", result["source_events"]) or not SHA256.fullmatch(proof.get("seal_sha256", ""))):
             raise Blocked("The B1 proof cannot be recorded as a verified receipt")
         body["proof"] = proof
     elif kind != "plan":

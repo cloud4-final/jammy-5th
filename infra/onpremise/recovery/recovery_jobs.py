@@ -28,7 +28,7 @@ def resources(operation, site, request, signer=None):
         sources = python_sources(("recovery_seal.py", "recovery_b1.py"))
         entry = "recovery_seal.py"
     elif site == "b":
-        sources = python_sources(("recovery_jobs.py", "recovery_write.py", "recovery_apply.py",
+        sources = python_sources(("recovery_jobs.py", "recovery_write.py", "recovery_apply.py", "recovery_b1.py",
                                   "plan-archive-recovery.py"))
         entry = "recovery_jobs.py"
     else:

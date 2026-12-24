@@ -17,6 +17,7 @@ PARQUET_LIMIT = 64 * 1024 * 1024
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 UTC_HOUR = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}")
 SHA256 = re.compile(r"[a-f0-9]{64}")
+METERING_PROFILES = frozenset(("solar", "ess", "datacenter"))
 
 
 def scope(request):
@@ -76,11 +77,8 @@ def manifest_files(seal, prefix, first, last):
     return files
 
 
-def archived_b(s3, request, read_rows):
-    plan, first, last = scope(request)
-    result = plan["result"]
-    hour = plan["hour_utc"]
-    prefix = f"jammy-meter/jammy-b/raw/profile=solar/dt={hour[:10]}/hour={hour[11:]}/"
+def archived_profile(s3, profile, hour, first, last, result, read_rows):
+    prefix = f"jammy-meter/jammy-b/raw/profile={profile}/dt={hour[:10]}/hour={hour[11:]}/"
     marker = prefix + "_SEALED-ingest-b.json"
     listed = archive_listing(s3, prefix)
     if marker not in listed:
@@ -112,6 +110,7 @@ def archived_b(s3, request, read_rows):
             event_id = row["event_id"]
             when = row["event_time"].astimezone(timezone.utc)
             if (not event_id or event_id in seen or row["ingest_id"] != "ingest-b"
+                    or row.get("profile", "solar") != profile
                     or when.replace(minute=0, second=0, microsecond=0) != start):
                 raise ValueError("Duplicate event or incorrect B Parquet owner/hour")
             seen.add(event_id)
@@ -120,6 +119,35 @@ def archived_b(s3, request, read_rows):
         raise ValueError("The B Parquet event identity or listing changed")
     return {"status": "not_needed_b_sealed", "source_batches": last - first + 1,
             "seal_sha256": seal_hash, "rows": len(seen), "files": len(files), "production_writes": 0}
+
+def archived_b(s3, request, read_rows):
+    plan, first, last = scope(request)
+    result = plan["result"]
+    hour = plan["hour_utc"]
+    profiles = result.get("source_profiles")
+    if profiles is None:
+        return archived_profile(s3, "solar", hour, first, last, result, read_rows)
+    if (not isinstance(profiles, dict) or not profiles.keys() <= METERING_PROFILES or "solar" not in profiles
+            or len(profiles) < 2 or any(not isinstance(proof, dict) or type(proof.get("rows")) is not int
+                                       or proof["rows"] <= 0 or not SHA256.fullmatch(proof.get("event_ids_sha256", ""))
+                                       for proof in profiles.values())
+            or sum(proof["rows"] for proof in profiles.values()) != result["source_events"]):
+        raise ValueError("Invalid profile evidence in the approved B archive plan")
+    proofs = {}
+    for profile, expected in sorted(profiles.items()):
+        begin, end = expected.get("sequence_range", [first, last])
+        if type(begin) is not int or type(end) is not int or not first <= begin <= end <= last:
+            raise ValueError("B profile range is outside the approved stream window")
+        fields = {"status": result["status"], **expected}
+        proof = archived_profile(s3, profile, hour, begin, end, fields, read_rows)
+        if proof["status"] != "not_needed_b_sealed":
+            return {"status": "verified_incomplete"}
+        proofs[profile] = proof
+    return {"status": "not_needed_b_sealed", "source_batches": last - first + 1,
+            "seal_sha256": proofs["solar"]["seal_sha256"], "profile_proofs": proofs,
+            "rows": sum(proof["rows"] for proof in proofs.values()),
+            "files": sum(proof["files"] for proof in proofs.values()), "production_writes": 0}
+
 
 
 def open_a_db():
@@ -323,7 +351,7 @@ def main(argv):
         else:
             client = aws_s3_client()
         reply = archived_b(client, request, lambda blob: read_table(
-            BytesIO(blob), columns=["event_id", "event_time", "ingest_id"]).to_pylist())
+            BytesIO(blob), columns=["event_id", "event_time", "ingest_id", "profile"]).to_pylist())
     elif operation == "verify_b1":
         reply = read_b1_proof(request)
     elif operation == "write_ready":

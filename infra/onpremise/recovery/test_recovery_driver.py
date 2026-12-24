@@ -29,7 +29,8 @@ class S3:
         return self
 
     def paginate(self, **kwargs):
-        return [{"Contents": [{"Key": key, "ETag": "stable"} for key in self.objects]}]
+        return [{"Contents": [{"Key": key, "ETag": "stable"} for key in self.objects
+                             if key.startswith(kwargs["Prefix"])]}]
 
     def get_object(self, *, Bucket, Key, IfMatch):
         self.gets.append(Key)
@@ -70,3 +71,31 @@ class RecoveryDriverTest(unittest.TestCase):
         wrong = [{**self.read(BODY)[0], "event_id": "other"}]
         with self.assertRaisesRegex(ValueError, "event identity"):
             archived_b(S3({SEALED: MARKER, PARQUET: BODY}), {"plan": self.plan}, lambda _: wrong)
+
+    def test_mixed_b_archive_requires_independent_ess_proof(self):
+        ess_key = PARQUET.replace("profile=solar", "profile=ess")
+        ess_seal = SEALED.replace("profile=solar", "profile=ess")
+        ess_id = "event-ess"
+        digest = sha256((ess_id + "\n").encode()).hexdigest()
+        body = b"ess fixture"
+        marker = json.dumps({"closure": {**CLOSURE, "event_ids_sha256": digest,
+                            "verified_files": [{"key": ess_key, "sha256": sha256(body).hexdigest(), "rows": 1}]},
+                            "files": [ess_key], "rows": 1}).encode()
+        result = self.plan["result"]
+        result.update(status="prepare_initial_archive", source_events=2, source_profiles={
+            "solar": {"rows": 1, "event_ids_sha256": CHECKSUM},
+            "ess": {"rows": 1, "event_ids_sha256": digest},
+        })
+        objects = {SEALED: MARKER, PARQUET: BODY}
+        request = {"plan": self.plan}
+        self.assertEqual(archived_b(S3(objects), request, self.read)["status"], "verified_incomplete")
+        objects.update({ess_seal: marker, ess_key: body})
+
+        def rows(raw):
+            if raw == body:
+                return [{**self.read(raw)[0], "profile": "ess", "event_id": ess_id}]
+            return self.read(raw)
+
+        verified = archived_b(S3(objects), request, rows)
+        self.assertEqual(verified["status"], "not_needed_b_sealed")
+        self.assertEqual(verified["rows"], 2)

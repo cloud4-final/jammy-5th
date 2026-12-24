@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 import tempfile
 
+from recovery_b1 import metering_profile
+
 
 AWS_BUCKET = "jammy-hybrid-backup-2026"
 AWS_PREFIX = "recovery/b-to-a/"
@@ -53,7 +55,7 @@ def inventory(path, hour, *, source=False):
                 raise ValueError(f"{path.name}에 지정 UTC 시간 밖의 계량이 있습니다.")
             if event_id in events:
                 duplicate_ids.add(event_id)
-            events[event_id] = (observed, digest)
+            events[event_id] = (metering_profile(row), observed, digest)
             if source:
                 sequence = int(row["stream_seq"])
                 batch_id = row["batch_id"]
@@ -85,7 +87,7 @@ def replay_selections(path, source, batches, missing_sequences):
         if row is None or row["batch_id"] != batch_id or not re.fullmatch(r"[a-f0-9]{64}", row["sha256"]):
             raise ValueError(f"순번 {sequence}의 원본 배치 ID 또는 해시를 확인할 수 없습니다.")
         events = row["events"]
-        by_id = {event["event_id"]: (utc(event["event_time_utc"]), event["payload_sha256"]) for event in events}
+        by_id = {event["event_id"]: (metering_profile(event), utc(event["event_time_utc"]), event["payload_sha256"]) for event in events}
         if len(events) != len(event_ids) or by_id != {event_id: source[event_id] for event_id in event_ids}:
             raise ValueError(f"순번 {sequence}의 원본 계량 목록이 검증한 자료와 다릅니다.")
         selection.append({"seq": sequence, "batch_id": batch_id, "sha256": row["sha256"], "events": len(events)})
@@ -172,6 +174,21 @@ def reconcile(record, raw_b, garage, b1_inventory=None, *, replay_manifest=None)
         "evidence": {"a_recovery": gate["evidence_ref"], "a_garage": snapshot["evidence_ref"],
                      "a_garage_observed_at": snapshot["observed_at"]},
     }
+    profiles = {}
+    for event_id, (profile, _, _) in source.items():
+        profiles.setdefault(profile, []).append(event_id)
+    if set(profiles) != {"solar"}:
+        if "solar" not in profiles:
+            raise ValueError("A mixed recovery requires solar settlement evidence")
+        positions = {event_id: seq for seq, (_, ids) in batches.items() for event_id in ids}
+        result["source_profiles"] = {
+            profile: {"rows": len(ids), "sequence_range": [min(positions[key] for key in ids),
+                                                           max(positions[key] for key in ids)],
+                      "event_ids_sha256": hashlib.sha256(
+                ("\n".join(sorted(ids)) + "\n").encode()).hexdigest()}
+            for profile, ids in profiles.items()
+        }
+        result["missing_solar_event_ids"] = sorted(event_id for event_id in missing if source[event_id][0] == "solar")
     if snapshot.get("seal_keys") is not None:
         seal_keys = snapshot["seal_keys"]
         prefix = f"jammy-a/raw/profile=solar/dt={hour:%Y-%m-%d}/hour={hour:%H}/"
@@ -191,13 +208,15 @@ def reconcile(record, raw_b, garage, b1_inventory=None, *, replay_manifest=None)
                 or utc(b1_readback["observed_at"]) < utc(snapshot["observed_at"])):
             raise ValueError("같은 봉인의 Garage 검증과 그 이후 B1 조회 근거가 필요합니다.")
         b1_events, _, b1_duplicates, b1_sha = inventory(b1_inventory, hour)
-        if any(b1_events.get(event_id) != value for event_id, value in source.items()) or b1_duplicates & source.keys():
+        settlement_source = {event_id: fact for event_id, fact in source.items() if fact[0] == "solar"}
+        if (any(b1_events.get(event_id) != value for event_id, value in settlement_source.items())
+                or b1_duplicates & settlement_source.keys()):
             result["next_step"] = "blocked_b1_readback"
         else:
             result["next_step"] = "b1_recovery_verified"
         result["sha256"]["b1_inventory"] = b1_sha
         result["evidence"]["b1"] = b1_readback["evidence_ref"]
-        result["b1_expected_events"] = len(source)
+        result["b1_expected_events"] = len(settlement_source)
     return result
 
 

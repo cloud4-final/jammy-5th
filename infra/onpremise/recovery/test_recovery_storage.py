@@ -40,6 +40,21 @@ class StorageProofTest(unittest.TestCase):
         self.assertEqual(after["summary_sha256"], before["summary_sha256"])
         self.assertEqual(after["conflicts"], 0)
 
+    def test_mixed_batch_requires_every_profile_in_a_storage(self):
+        source = json.loads(self.manifest)
+        for index, profile in ((1, "ess"), (2, "datacenter")):
+            source["events"][index]["profile"] = profile
+            self.rows[index]["profile"] = profile
+        self.manifest = json.dumps(source).encode()
+        plan = self.request["plan"]
+        plan["result"]["selected_replay"]["source_manifest_sha256"] = sha256(self.manifest).hexdigest()
+        self.request["plan_sha256"] = sha256(canonical_plan(plan)).hexdigest()
+        proof = self.probe(self.rows, {1: self.receipt})
+        self.assertEqual(proof["verified_batches"], {self.batch["batch_id"]: self.batch["sha256"]})
+        self.assertEqual(self.probe(self.rows[:2], {1: self.receipt})["verified_batches"], {})
+        mismatch = [{**row, "profile": "solar"} for row in self.rows]
+        self.assertEqual(self.probe(mismatch, {1: self.receipt})["conflicts"], 2)
+
     def test_inconsistent_evidence_reports_conflicts_and_duplicates(self):
         altered = [{**self.rows[0], "payload": b"unexpected"}, *self.rows]
         proof = self.probe(altered, {1: {**self.receipt, "source_sha256": "0" * 64}})

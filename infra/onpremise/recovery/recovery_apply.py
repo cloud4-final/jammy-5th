@@ -177,7 +177,7 @@ class Recovery:
             raise Blocked("복구 결과 봉인이나 기존 봉인 보존을 확인할 수 없습니다.")
         proof = self.call("verify_b1", seal_sha256=checksum, marker_sha256=result.get("marker_sha256", {}))
         if (proof.get("status") != "b1_recovery_verified" or proof.get("seal_sha256") != checksum
-                or proof.get("events") != self.result["source_events"] or proof.get("duplicates") != 0):
+                or proof.get("events") != self.result.get("source_profiles", {}).get("solar", {}).get("rows", self.result["source_events"]) or proof.get("duplicates") != 0):
             raise Blocked("B1 읽기 결과가 승인한 입력 범위·봉인과 일치하지 않습니다.")
         self.gate()
         self.call("record_receipt", proof=proof)
