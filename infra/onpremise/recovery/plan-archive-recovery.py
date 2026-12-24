@@ -180,8 +180,11 @@ def reconcile(record, raw_b, garage, b1_inventory=None, *, replay_manifest=None)
     if set(profiles) != {"solar"}:
         if "solar" not in profiles:
             raise ValueError("A mixed recovery requires solar settlement evidence")
+        positions = {event_id: seq for seq, (_, ids) in batches.items() for event_id in ids}
         result["source_profiles"] = {
-            profile: {"rows": len(ids), "event_ids_sha256": hashlib.sha256(
+            profile: {"rows": len(ids), "sequence_range": [min(positions[key] for key in ids),
+                                                           max(positions[key] for key in ids)],
+                      "event_ids_sha256": hashlib.sha256(
                 ("\n".join(sorted(ids)) + "\n").encode()).hexdigest()}
             for profile, ids in profiles.items()
         }

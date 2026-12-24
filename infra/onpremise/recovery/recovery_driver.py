@@ -135,8 +135,11 @@ def archived_b(s3, request, read_rows):
         raise ValueError("Invalid profile evidence in the approved B archive plan")
     proofs = {}
     for profile, expected in sorted(profiles.items()):
+        begin, end = expected.get("sequence_range", [first, last])
+        if type(begin) is not int or type(end) is not int or not first <= begin <= end <= last:
+            raise ValueError("B profile range is outside the approved stream window")
         fields = {"status": result["status"], **expected}
-        proof = archived_profile(s3, profile, hour, first, last, fields, read_rows)
+        proof = archived_profile(s3, profile, hour, begin, end, fields, read_rows)
         if proof["status"] != "not_needed_b_sealed":
             return {"status": "verified_incomplete"}
         proofs[profile] = proof

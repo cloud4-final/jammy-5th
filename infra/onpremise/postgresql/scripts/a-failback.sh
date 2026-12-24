@@ -225,8 +225,8 @@ wait_stream() { # 받는 서버, 기다릴 초
 # ---------- B 마지막 시간 봉인 ----------
 # 보관기 설정(이미지·환경·인증)을 그대로 복사한 일회성 Job으로 archiver seal 실행. 성공이면 0
 seal_job() { # 시간, 근거 파일
-  local hour=$1 ev=$2 name dep spec i st out
-  name="archiver-seal-$(date +%m%d%H%M%S)"
+  local hour=$1 ev=$2 profile=${3:-$SEAL_PROFILE} name dep spec i st out
+  name="archiver-seal-$(date +%m%d%H%M%S)-$profile"
   if [ "$MODE" = seal-retry ]; then
     name="${name}-${RANDOM}"
     printf 'job %s\n' "$name" >> "$retry_restore_file" || return 1
@@ -234,7 +234,7 @@ seal_job() { # 시간, 근거 파일
   fi
   kbi create configmap "$name" --from-file=evidence.json=/dev/stdin < "$ev" >/dev/null || return 1
   dep=$(kb get deploy jammy-platform-archiver-b -o json) || return 1
-  spec=$(jq --arg n "$name" --arg h "$hour" --arg p "$SEAL_PROFILE" --arg o "$SEAL_OWNER" --arg mode "$MODE" '
+  spec=$(jq --arg n "$name" --arg h "$hour" --arg p "$profile" --arg o "$SEAL_OWNER" --arg mode "$MODE" '
     {apiVersion:"batch/v1", kind:"Job", metadata:{name:$n, namespace:"jammy", labels:{"jammy.dr/seal":"true"}},
      spec:{backoffLimit:0, ttlSecondsAfterFinished:604800, template:(.spec.template
        | .spec.restartPolicy="Never"
@@ -368,11 +368,14 @@ seal_retry_restore() {
 }
 
 emit_recovery_check() {
-  local fid=$1 old_epoch=$2 new_epoch=$3 closure=null range=null
+  local fid=$1 old_epoch=$2 new_epoch=$3 closure=null range=null profiles=null
   local receipt="$STATE/a-recovered-$fid.json" staged status=incomplete
   if [ "$SEAL_PUBLISHED" = 1 ]; then
     status=published
     closure=$(jq -ce . "$STATE/seal-evidence-$fid.json") || return 1
+    if [ "$SEAL_PROFILE" = all ]; then
+      profiles=$(jq -ce . "$STATE/seal-profiles-$fid.json") || return 1
+    fi
   fi
   range=$(jq -ce --arg id "$fid" --arg epoch "$old_epoch" '
       select(.id == $id and .epoch == $epoch) | [(.first|tonumber), (.last|tonumber)]
@@ -381,11 +384,12 @@ emit_recovery_check() {
   jq -n --arg recovery_id "$fid" --argjson b_lease_epoch "$old_epoch" \
       --argjson a_lease_epoch "$new_epoch" --arg completed_at_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       --arg b_seal_status "$status" --arg hour_utc "$SEAL_WINDOW_UTC" \
-      --argjson raw_b_retained_range "$range" --argjson closure "$closure" \
+      --argjson raw_b_retained_range "$range" --argjson closure "$closure" --argjson profiles "$profiles" \
       '{schema_version:1, event:"a_failback_complete", recovery_id:$recovery_id,
         a_ready:true, completed_at_utc:$completed_at_utc, a_lease_epoch:$a_lease_epoch,
         b_lease_epoch:$b_lease_epoch, b_seal_status:$b_seal_status,
-        raw_b_retained_range:$raw_b_retained_range, b_seal:{hour_utc:$hour_utc,closure:$closure}}' \
+        raw_b_retained_range:$raw_b_retained_range, b_seal:{hour_utc:$hour_utc,closure:$closure}}
+        | if $profiles == null then . else .b_seal.closures_by_profile=$profiles end' \
       > "$staged" || return 1
   mv "$staged" "$receipt" || return 1
   if [ -x "$HOME/.local/share/jammy-recovery/current/check" ]; then
@@ -429,12 +433,36 @@ seal_from_stream() {
     return 1
   fi
   SEAL_WINDOW_UTC=$hour
-  if seal_job "$hour" "$ev"; then
-    SEAL_PUBLISHED=1
-    SEAL_RESULT="봉인 완료 ($hour UTC)"
-    return 0
+  if [ "$SEAL_PROFILE" = all ]; then
+    local names profile per_profile
+    jq -ce '.closures_by_profile' <<<"$answer" > "$STATE/seal-profiles-$fid.json" || return 1
+    names=$(jq -er '.closures_by_profile | keys[]' <<<"$answer") || return 1
+    while IFS= read -r profile; do
+      # Each Job starts only after the prior Job has completed.
+      if [ "$(js_stream_bounds)" != "$stream" ] || ! seal_sources_closed; then
+        SEAL_RESULT="봉인 미완료: 프로필 게시 전 B 상태 변경"
+        return 1
+      fi
+      if [ "$MODE" = seal-retry ] && ! {
+        seal_retry_flux_held && lease_state && seal_retry_ready "$epoch" "$stream";
+      }; then
+        SEAL_RESULT="봉인 미완료: 프로필 게시 전 원복 조건 변경"
+        return 1
+      fi
+      per_profile="$STATE/seal-evidence-$fid-$profile.json"
+      jq -ce --arg p "$profile" '.closures_by_profile[$p]' <<<"$answer" > "$per_profile" || return 1
+      if ! seal_job "$hour" "$per_profile" "$profile"; then
+        SEAL_RESULT="봉인 미완료: $profile Job 실패, 근거 $per_profile"
+        return 1
+      fi
+    done <<<"$names"
+  elif ! seal_job "$hour" "$ev"; then
+    SEAL_RESULT="봉인 미완료: archiver seal 실패, 근거 $ev (위 seal 로그 확인)"
+    return 1
   fi
-  SEAL_RESULT="봉인 미완료: archiver seal 실패, 근거 $ev (위 seal 로그 확인)"; return 1
+  SEAL_PUBLISHED=1
+  SEAL_RESULT="봉인 완료 ($hour UTC)"
+  return 0
 }
 
 if [ "$MODE" = preflight ]; then

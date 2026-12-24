@@ -27,6 +27,9 @@ def evaluate(evidence):
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("invalid event ID digest")
 
+    positions = stream.get("sequence_positions")
+    if positions is not None and (type(positions) is not int or not 0 < positions <= end - start + 1):
+        raise ValueError("invalid observed profile sequence count")
     checks = {
         "adjacent_sequences_outside_hour": (stream["preceding_seq_in_window"] is False
                                             and stream["following_seq_in_window"] is False),
@@ -37,8 +40,8 @@ def evaluate(evidence):
                                       and archive["parquet_objects"] == archive["manifest_objects"]
                                       and bool(re.fullmatch(r"[0-9a-f]{64}", archive["object_hash_index_sha256"])),
         "sequences_match": (archive["first_seq"] == start and archive["last_seq"] == end
-                            and archive["contiguous_sequences"] is True
-                            and archive["sequence_positions"] == end - start + 1),
+                            and archive["sequence_positions"] == (end - start + 1 if positions is None else positions)
+                            and archive["contiguous_sequences"] is (positions is None or positions == end - start + 1)),
         "unique_event_ids_match": (archive["verified_parquet_rows"] == rows
                                    and archive["duplicate_event_id"] == 0
                                    and archive["sorted_archive_ids_sha256"] == digest),
@@ -75,7 +78,8 @@ def publication_evidence(report, attestation, *, failback_id, lease_epoch,
     verified = evaluate(report)
     scope = verified["scope"]
     if (not verified["archive_matches_stream"] or scope["profile"] != profile
-            or not first <= scope["first_seq"] <= scope["last_seq"] == last):
+            or not first <= scope["first_seq"] <= scope["last_seq"] <= last
+            or (profile == "solar" or "sequence_positions" not in report["nats"]) and scope["last_seq"] != last):
         raise ValueError("archive must match the closed final JetStream sequence range")
     return scope["utc_partition"], {
         "failback_id": failback_id, "lease_epoch": epoch, "ingest_gone_at": ingest_gone_at,
@@ -83,6 +87,30 @@ def publication_evidence(report, attestation, *, failback_id, lease_epoch,
         "final_seq": scope["last_seq"], "rows": scope["rows"],
         "event_ids_sha256": scope["event_ids_sha256"],
     }
+
+
+def closure_set(report, failback_id, epoch, gone, owner, profile, first, last):
+    if profile != "all":
+        hour, seal = publication_evidence(
+            report, report["closeout"], failback_id=failback_id, lease_epoch=epoch,
+            ingest_gone_at=gone, owner=owner, profile=profile, stream_first=first, stream_last=last,
+        )
+        return {"hour": hour, "seal": seal}
+    entries = report["profiles"]
+    if (report["schema_version"] != 2 or not isinstance(entries, dict)
+            or "solar" not in entries or not set(entries) <= {"solar", "ess", "datacenter"}):
+        raise ValueError("Invalid set of raw-b profiles")
+    closures, hours = {}, set()
+    for name, proof in entries.items():
+        hour, seal = publication_evidence(
+            proof, proof["closeout"], failback_id=failback_id, lease_epoch=epoch,
+            ingest_gone_at=gone, owner=owner, profile=name, stream_first=first, stream_last=last,
+        )
+        closures[name] = seal
+        hours.add(hour)
+    if len(hours) != 1:
+        raise ValueError("B profile seals must use the same hour")
+    return {"hour": hours.pop(), "seal": closures["solar"], "closures_by_profile": closures}
 
 
 def main():
@@ -96,11 +124,7 @@ def main():
         report = json.loads(raw)
         if args.closeout:
             failback_id, epoch, gone, owner, profile, first, last = args.closeout
-            hour, seal = publication_evidence(
-                report, report["closeout"], failback_id=failback_id, lease_epoch=epoch,
-                ingest_gone_at=gone, owner=owner, profile=profile, stream_first=first, stream_last=last,
-            )
-            print(json.dumps({"hour": hour, "seal": seal}))
+            print(json.dumps(closure_set(report, failback_id, epoch, gone, owner, profile, first, last)))
             return 0
         result = evaluate(report)
     except (OSError, ValueError, TypeError, KeyError) as exc:

@@ -65,11 +65,27 @@ def published_plan(event):
             or not HASH.fullmatch(closure["event_ids_sha256"])
             or (hour.minute, hour.second, hour.microsecond) != (0, 0, 0)):
         raise ValueError("B seal proof does not match the recovery event")
+    result = {"status": "verify_published_b_archive", "a_lease_epoch": event["a_lease_epoch"],
+              "event_ids_sha256": closure["event_ids_sha256"], "rows": rows, "source_batches": last - first + 1}
+    profiles = event["b_seal"].get("closures_by_profile")
+    if profiles is not None:
+        if (not isinstance(profiles, dict) or profiles.get("solar") != closure
+                or not set(profiles) <= {"solar", "ess", "datacenter"}):
+            raise ValueError("Profile closure set differs from the closed B hour")
+        proofs = {}
+        for profile, evidence in profiles.items():
+            begin, finish = evidence["first_seq"], evidence["final_seq"]
+            count, digest = evidence["rows"], evidence["event_ids_sha256"]
+            if (any(evidence[k] != closure[k] for k in ("failback_id", "lease_epoch", "ingest_gone_at", "stream", "stream_last_seq"))
+                    or type(begin) is not int or type(finish) is not int or not first <= begin <= finish <= last
+                    or type(count) is not int or count < 1 or not HASH.fullmatch(digest)):
+                raise ValueError("Profile closure is outside the approved raw-b suffix")
+            proofs[profile] = {"rows": count, "event_ids_sha256": digest, "sequence_range": [begin, finish]}
+        if len(proofs) > 1:
+            result["source_profiles"] = proofs
+            result["source_events"] = sum(proof["rows"] for proof in proofs.values())
     return {"recovery_id": case, "hour_utc": hour.strftime("%Y-%m-%dT%H"),
-            "sequence_range": [first, last],
-            "result": {"status": "verify_published_b_archive", "a_lease_epoch": event["a_lease_epoch"],
-                       "event_ids_sha256": closure["event_ids_sha256"], "rows": rows,
-                       "source_batches": last - first + 1}}
+            "sequence_range": [first, last], "result": result}
 
 
 def valid_range(bounds):
@@ -125,7 +141,8 @@ def automatic_check(event, directory, installation):
     if event["b_seal_status"] == "published":
         expected = published_plan(event)
         if (plan["sequence_range"] != expected["sequence_range"] or plan["hour_utc"] != expected["hour_utc"]
-                or plan["result"].get("event_ids_sha256") != expected["result"]["event_ids_sha256"]):
+                or plan["result"].get("event_ids_sha256") != expected["result"]["event_ids_sha256"]
+                or plan["result"].get("source_profiles") != expected["result"].get("source_profiles")):
             raise ValueError("Stored plan does not match the published B closure")
     else:
         bounds = plan["sequence_range"]
