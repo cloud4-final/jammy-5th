@@ -12,7 +12,7 @@ COMMANDS = ["apt-get", "snap", "curl", "aws", "certbot", "nginx", "systemctl", "
 def boot(case, behave):
     script = render(TEMPLATE, {
         "allocation_id": "eipalloc-1", "tls_secret": "tls", "secret_param": "/secret", "image_param": "/image",
-        "host": "origin.test", "email": "ops@test", "environment": {"A": "1"},
+        "host": "origin.test", "viewer_host": "portal.test", "email": "ops@test", "environment": {"A": "1"},
     })
     aws = '[ "$2" = get-parameter ] && echo value\n[ "$2" = get-secret-value ] && [ -z "$STORED" ] && exit 254\n'
     defaults = {"curl": "echo i-test\n", "aws": aws}

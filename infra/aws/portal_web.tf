@@ -269,6 +269,7 @@ resource "aws_launch_template" "portal_relay" {
 
   user_data = base64encode(templatefile("${path.module}/userdata/portal-relay.sh.tftpl", {
     host          = each.value
+    viewer_host   = local.portal_domain
     email         = var.alert_email
     allocation_id = aws_eip.portal_relay[each.key].allocation_id
     tls_secret    = aws_secretsmanager_secret.portal_origin_tls[each.key].name
@@ -397,7 +398,7 @@ resource "aws_cloudfront_distribution" "portal_viewer" {
   default_cache_behavior {
     target_origin_id         = var.relay_count == 2 ? "relays" : "relay-a"
     viewer_protocol_policy   = "redirect-to-https"
-    allowed_methods          = ["GET", "HEAD", "OPTIONS"]
+    allowed_methods          = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
     cached_methods           = ["GET", "HEAD"]
     cache_policy_id          = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
     origin_request_policy_id = "b689b0a8-53d0-40ab-baf2-68738e2966ac"
