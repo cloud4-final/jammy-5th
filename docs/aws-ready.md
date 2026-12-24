@@ -156,7 +156,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
 7. 검증:
    ```sh
    curl -sS -o /dev/null -w '%{http_code}\n' https://portal.jammy.cloud/healthz          # 200
-   curl -sS -o /dev/null -w '%{http_code}\n' https://portal.jammy.cloud/                 # 401
+   curl -sS -o /dev/null -w '%{http_code}\n' -H 'Accept: text/html' https://portal.jammy.cloud/   # 로그인 화면이 있는 image 200, 이전 image 401
    curl -sS -u <user> -N --max-time 20 https://portal.jammy.cloud/events                  # live event 수신
    curl -sS -m 5 https://portal-origin.jammy.cloud/healthz                               # timeout (CloudFront만 허용)
    ```
@@ -173,7 +173,7 @@ jammy-5th PR을 #219, #220, #221, #222, AWS 사업자 포털 PR(relay, CloudFron
      --instance-id <relay instance id> --no-should-decrement-desired-capacity
    ```
    수 분 뒤 `/healthz` 200과 `journalctl -u cloud-final`에 새 인증서 발급이 없는지 확인한다. `portal_web_image` 오류처럼 교체로 고쳐지지 않는 원인이면 교체가 반복되므로 이전 digest로 되돌린다.
-10. `relay_count=2`는 AZ c에 두 번째 Auto Scaling group, EIP, `portal-origin-c.jammy.cloud`를 만들고 CloudFront origin group으로 대기시킨다. 사용 전 한 대를 종료해 failover를 확인한다. 1대 구성에서 AMI, instance type, user-data 변경 apply는 instance를 교체해 수 분 끊긴다. 2대 구성은 apply가 instance를 교체하지 않는다. §6.9의 명령으로 한 대를 종료하고 `/healthz` 200을 확인한 뒤 다음 대를 종료한다.
+10. `relay_count=2`는 AZ c에 두 번째 Auto Scaling group, EIP, `portal-origin-c.jammy.cloud`를 만들고 CloudFront origin group으로 대기시킨다. 사용 전 한 대를 종료해 failover를 확인한다. 1대 구성에서 AMI, instance type, user-data 변경 apply는 instance를 교체해 수 분 끊긴다. 2대 구성은 apply가 instance를 교체하지 않는다. 로그인 cookie 서명 key `PORTAL_SESSION_KEY`(base64 32 byte)가 없으면 relay process마다 무작위 key를 쓰므로 relay가 바뀌면 다시 로그인해야 한다. 2대로 늘리기 전에 두 relay에 같은 key를 secret으로 공급하는 변경이 필요하다. §6.9의 명령으로 한 대를 종료하고 `/healthz` 200을 확인한 뒤 다음 대를 종료한다.
 11. 부하 시험: 시험 key를 쓰는 별도 조건에서 SSE 1,000 연결 30분과 교체 1회를 확인하고 polling 1,000 연결을 짧게 확인한다. 화면이 polling으로 오래 남으면 CloudFront 요청 비용이 월 약 $200까지 늘 수 있으므로 CloudFront 요청 수를 확인한다.
 12. rollback: `portal_web_enabled=false`를 적용한다. 거점 동작은 영향이 없다. plan에 삭제가 있으므로 `terraform-plan` CI의 삭제 감지가 실패하는 것이 정상이다. `portal_foundation_enabled`와 `portal_plants_enabled`는 끄지 않는다. 끄면 secret이 30일 삭제 예약되어 다시 켤 때 apply가 실패한다. 이미 껐다면 flag를 `true`로 되돌리고 apply 전에 복구와 import를 한다.
    ```sh

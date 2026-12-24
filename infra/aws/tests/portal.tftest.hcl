@@ -45,6 +45,11 @@ run "one_self_replacing_relay" {
     condition     = length(aws_cloudfront_distribution.portal_viewer[0].origin_group) == 0 && length(aws_lambda_function.site_stop) == 0
     error_message = "A single relay has no origin group and the site alarm has its own flag."
   }
+
+  assert {
+    condition     = contains(aws_cloudfront_distribution.portal_viewer[0].default_cache_behavior[0].allowed_methods, "POST")
+    error_message = "The portal login form is posted through CloudFront."
+  }
 }
 
 run "two_relays_fail_over" {
