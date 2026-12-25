@@ -181,12 +181,29 @@ def run(path, state_root, installation):
             previous = json.loads(result_file.read_text())
             if previous["event_sha256"] != fingerprint:
                 raise ValueError("The recovery event changed after registration")
-            if previous.get("check_complete"):
+            if previous.get("check_complete") and (
+                not event.get("a_boundary_capture") or previous.get("a_boundary", {}).get("status") == "boundary_no_change"
+            ):
                 return previous
         try:
             result = automatic_check(event, case_dir, installation)
         except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as error:
             result = {"status": "check_blocked", "reason": type(error).__name__}
+        if event.get("a_boundary_capture"):
+            write_json(case_dir / "a-boundary-capture.json", event)
+            try:
+                process = subprocess.run(
+                    [str(installation / "check"), case, str(event["a_lease_epoch"]), "--boundary"],
+                    text=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=45, check=True,
+                )
+                boundary = json.loads(process.stdout)
+                if boundary["recovery_id"] != case or boundary["production_writes"] != 0:
+                    raise ValueError("The boundary reader returned an unexpected scope")
+                if boundary["status"] not in {"boundary_archives_required", "boundary_no_change"}:
+                    raise ValueError("The boundary reader returned an unknown outcome")
+                result["a_boundary"] = boundary
+            except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as error:
+                result["a_boundary"] = {"status": "boundary_read_blocked", "reason": type(error).__name__}
         record = {**result, "recovery_id": case, "a_lease_epoch": event["a_lease_epoch"],
                   "event_sha256": fingerprint, "production_writes": 0}
         write_json(result_file, record)
