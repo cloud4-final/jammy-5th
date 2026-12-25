@@ -180,6 +180,24 @@ fi
 echo "lease: holder=B epoch=$L_EPOCH"
 
 step "3 db-b2 승격"
+# Preserve the last receive/replay boundary while this database is still a standby.
+# Recovery proceeds if evidence collection fails, but that run cannot auto-plan an A repair.
+boundary_file="$FLUX_STATE/b-standby-before-promotion-epoch-$L_EPOCH.json"
+if [ ! -e "$boundary_file" ]; then
+  boundary_capture=$(dbq "select json_build_object(
+      'replayed_at_utc', to_char(pg_last_xact_replay_timestamp() at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+      'replay_lsn', pg_last_wal_replay_lsn()::text)
+      where pg_is_in_recovery() and pg_last_xact_replay_timestamp() is not null
+        and pg_last_wal_receive_lsn()=pg_last_wal_replay_lsn()" 2>/dev/null) || boundary_capture=
+  if [ -n "$boundary_capture" ] && staged=$(mktemp "$FLUX_STATE/.b-standby-XXXXXXXX"); then
+    if jq -ce --argjson epoch "$L_EPOCH" '. + {b_lease_epoch:$epoch}' <<<"$boundary_capture" > "$staged"; then
+      ln "$staged" "$boundary_file" || echo "경계 기록을 이미 보관했거나 기록할 수 없습니다."
+    fi
+    rm -f "$staged"
+  else
+    echo "A 전환 경계용 B 재생 시각을 확인하지 못했습니다."
+  fi
+fi
 [ "$(dbq "select pg_promote(true, 60)")" = t ] || die "승격 실패"
 [ "$(dbq "select pg_is_in_recovery()")" = f ] || die "승격 뒤에도 복제본 상태"
 dbq "select txid_current()" >/dev/null || die "쓰기 확인 실패"

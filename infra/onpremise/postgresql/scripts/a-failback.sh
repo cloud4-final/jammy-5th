@@ -367,8 +367,43 @@ seal_retry_restore() {
   exit "$status"
 }
 
+capture_old_a_boundary() {
+  local marker newest=0 selected lower epoch result staged receipt
+  for marker in "$FLUX_STATE"/b-standby-before-promotion-epoch-*.json; do
+    [[ -f "$marker" && "${marker##*/}" =~ ^b-standby-before-promotion-epoch-([1-9][0-9]*)\.json$ ]] || continue
+    if (( BASH_REMATCH[1] > newest )); then
+      newest=${BASH_REMATCH[1]}
+      selected=$marker
+    fi
+  done
+  [ "$newest" -gt 0 ] || return 1
+  marker=$(jq -ce --argjson epoch "$newest" 'select(.b_lease_epoch == $epoch and (.replay_lsn | type == "string"))' "$selected") || return 1
+  lower=$(jq -er '.replayed_at_utc | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$"))' <<<"$marker") || return 1
+  epoch=$(jq -er '.b_lease_epoch | numbers' <<<"$marker") || return 1
+  receipt="$STATE/old-a-boundary-epoch-$epoch.json"
+  [ ! -e "$receipt" ] || return 0
+  result=$(pq db-main "with recent as materialized (
+      select batch_id, processed_at from jammy.processed_batches
+      where consumer='processor' and processed_at >= '$lower'::timestamptz
+        and processed_at <= '$lower'::timestamptz + interval '15 minutes'
+      order by processed_at, batch_id limit 129)
+    select json_build_object('a_receipts', coalesce(json_agg(json_build_object(
+      'batch_id', batch_id, 'processed_at_utc', processed_at) order by processed_at, batch_id), '[]'))
+    from recent having not pg_is_in_recovery() and count(*) <= 128") || return 1
+  [ -n "$result" ] || return 1
+  staged=$(mktemp "$STATE/.old-a-boundary-XXXXXXXX") || return 1
+  if ! jq -ce --argjson b "$marker" --arg captured "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+       '{b_lease_epoch:$b.b_lease_epoch,last_b_replay_at_utc:$b.replayed_at_utc,
+         replay_lsn:$b.replay_lsn,captured_at_utc:$captured,a_receipts:.a_receipts}' <<<"$result" > "$staged"; then
+    rm -f "$staged"
+    return 1
+  fi
+  ln "$staged" "$receipt" || { rm -f "$staged"; return 1; }
+  rm -f "$staged"
+}
+
 emit_recovery_check() {
-  local fid=$1 old_epoch=$2 new_epoch=$3 closure=null range=null profiles=null
+  local fid=$1 old_epoch=$2 new_epoch=$3 closure=null range=null profiles=null boundary=null
   local receipt="$STATE/a-recovered-$fid.json" staged status=incomplete
   if [ "$SEAL_PUBLISHED" = 1 ]; then
     status=published
@@ -380,15 +415,18 @@ emit_recovery_check() {
   range=$(jq -ce --arg id "$fid" --arg epoch "$old_epoch" '
       select(.id == $id and .epoch == $epoch) | [(.first|tonumber), (.last|tonumber)]
     ' "$STATE/seal-retry-$fid.json" 2>/dev/null) || range=null
+  boundary=$(jq -ce --argjson epoch "$old_epoch" 'select(.b_lease_epoch == $epoch)' \
+    "$STATE/old-a-boundary-epoch-$old_epoch.json" 2>/dev/null) || boundary=null
   staged=$(mktemp "$STATE/.a-recovered-$fid.XXXXXXXX") || return 1
   jq -n --arg recovery_id "$fid" --argjson b_lease_epoch "$old_epoch" \
       --argjson a_lease_epoch "$new_epoch" --arg completed_at_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       --arg b_seal_status "$status" --arg hour_utc "$SEAL_WINDOW_UTC" \
-      --argjson raw_b_retained_range "$range" --argjson closure "$closure" --argjson profiles "$profiles" \
+      --argjson raw_b_retained_range "$range" --argjson closure "$closure" --argjson profiles "$profiles" --argjson boundary "$boundary" \
       '{schema_version:1, event:"a_failback_complete", recovery_id:$recovery_id,
         a_ready:true, completed_at_utc:$completed_at_utc, a_lease_epoch:$a_lease_epoch,
         b_lease_epoch:$b_lease_epoch, b_seal_status:$b_seal_status,
-        raw_b_retained_range:$raw_b_retained_range, b_seal:{hour_utc:$hour_utc,closure:$closure}}
+        raw_b_retained_range:$raw_b_retained_range, b_seal:{hour_utc:$hour_utc,closure:$closure},
+        a_boundary_capture:$boundary}
         | if $profiles == null then . else .b_seal.closures_by_profile=$profiles end' \
       > "$staged" || return 1
   mv "$staged" "$receipt" || return 1
@@ -633,6 +671,7 @@ if [ "$MODE" = rejoin ]; then
   ka scale deploy --all --replicas=0 >/dev/null || die "A 앱 0으로 줄이기 실패 (cp-a1 접속 확인)"
   wait_zero ka "$A_CORE" "A 앱(A DB를 멈추기 전에 확인 필요)"
   echo "A 앱 모두 0 (dispatcher·processor·ingest·지시 API Pod 0개 확인)"
+  capture_old_a_boundary || echo "A 전환 경계 근거를 캡처하지 못했습니다. 경계 복구 판정을 보류합니다."
   for h in "${A_DBS[@]}"; do rs $h "sudo -n systemctl stop postgresql@17-main" && echo "$h PostgreSQL 멈춤"; done
 
   step "3 기록과 보관"
