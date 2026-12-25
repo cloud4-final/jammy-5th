@@ -85,3 +85,11 @@ Kubernetes 연결과 함께 명령 종료 시 통로를 닫는다.
 - 결과는 `~/jammy-recovery/<복귀 ID>/automatic-check.json`에 저장한다. 같은 회차의
   완료된 읽기 확인은 기록을 재사용한다. epoch·회차·B 범위가 다르면 보류한다.
   운영 쓰기는 기존 `apply first`와 `apply rest` 단계에서 각각 승인한다.
+
+## 복구 관측기
+
+운영자 Mac에서 `python3 dr_watch.py watch --ssh-config <설정 파일> --target <SSH 별칭> --state-dir <기록 디렉터리>`를 실행한다. 별칭은 이미 검증된 관측 허브와 SSH 호스트 키를 사용한다. 허브에서 VictoriaMetrics를 읽고, Mac의 `status.json`을 갱신한다. `events.jsonl`에는 상태나 사유가 바뀐 경우만 남는다.
+
+최신 lease 지표와 DB 역할이 합의하는지 본다. 값의 신선도는 120초를 기준으로 한다. 한쪽 지표나 B 큐 관측이 없거나 주 DB가 둘이면 `needs_attention`을 남긴다. 이 상태는 직접 DynamoDB 읽기와 쓰기 차단 검증을 거치는 인수 승인 기준과 별개다. 관측기는 DB, 큐, Flux, Slack에 쓰지 않는다.
+
+Mac에서 LaunchAgent를 쓰는 경우 주기를 30초 이상으로 설정한다. 중지할 때는 LaunchAgent를 내리고 필요하면 기록 파일을 보관한다.
