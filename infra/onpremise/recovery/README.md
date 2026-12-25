@@ -93,3 +93,9 @@ Kubernetes 연결과 함께 명령 종료 시 통로를 닫는다.
 최신 lease 지표와 DB 역할이 합의하는지 본다. 값의 신선도는 120초를 기준으로 한다. 한쪽 지표나 B 큐 관측이 없거나 주 DB가 둘이면 `needs_attention`을 남긴다. 이 상태는 직접 DynamoDB 읽기와 쓰기 차단 검증을 거치는 인수 승인 기준과 별개다. 관측기는 DB, 큐, Flux, Slack에 쓰지 않는다.
 
 Mac에서 LaunchAgent를 쓰는 경우 주기를 30초 이상으로 설정한다. 중지할 때는 LaunchAgent를 내리고 필요하면 기록 파일을 보관한다.
+
+### 실제 복구 단계 알림
+
+`dr_progress_alerts.py`는 관측 허브에 SSH로 접속해 실제 진행 API의 최근 5분 이내 확인 단계만 기존 Alertmanager로 보낸다. Alertmanager의 기본 수신기가 기존 팀 Slack 채널로 전달하며, 별도 웹훅 파일은 필요하지 않다. 회차와 단계가 같은 이력은 한 번만 접수한다. 보존 리허설과 미확인 단계에는 알림을 만들지 않는다.
+
+실행할 때 관측기와 같은 `--ssh-config`, `--target`, `--state-dir`을 사용한다. 복구 단계가 전환됐을 때의 알림과 Alertmanager의 기존 종료 통지는 각각 다른 상태다.
