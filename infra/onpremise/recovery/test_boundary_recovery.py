@@ -1,7 +1,10 @@
 from datetime import datetime
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from boundary_recovery import archive_digest, plan
+from boundary_recovery import archive_digest, plan, qualify
 
 
 now = datetime.fromisoformat("2026-12-25T16:00:00+00:00")
@@ -30,6 +33,32 @@ archive = [
 
 
 class BoundaryRecoveryTest(unittest.TestCase):
+    def test_approval_hash_requires_a_captured_digest_and_complete_b_readback(self):
+        capture = {**event, "a_boundary_capture": {
+            "last_b_replay_at_utc": boundary["last_b_replay_at_utc"],
+            "b_lease_epoch": boundary["b_lease_epoch"], "captured_at_utc": "2026-12-25T15:45:00Z",
+            "a_receipts": [dict(row) for row in boundary["a_only_receipts"]],
+        }}
+        proof = {"boundary": {**boundary, "a_only_receipts": [boundary["a_only_receipts"][1]]},
+                 "archived_events": archive[1:], "b_batches_checked": ["resource-batch"], "b_batches_present": []}
+        with TemporaryDirectory() as directory:
+            file = Path(directory) / "archive.json"
+            self.assertEqual(qualify(capture, {"solar-batch"}, file, now)["status"], "boundary_archives_required")
+            file.write_text(json.dumps(proof))
+            file.chmod(0o600)
+            self.assertEqual(qualify(capture, {"solar-batch"}, file, now)["status"], "boundary_source_digest_required")
+            capture["a_boundary_capture"]["a_receipts"][1].update(
+                source_event_count=2, source_events_sha256=archive_digest(archive[1:]))
+            result = qualify(capture, {"solar-batch"}, file, now)
+            self.assertEqual(result["status"], "boundary_write_approval_required")
+            self.assertEqual(result["plan_events"], 2)
+            self.assertEqual(result["production_writes"], 0)
+            proof["b_batches_checked"] = []
+            file.write_text(json.dumps(proof))
+            with self.assertRaisesRegex(ValueError, "B DB proof"):
+                qualify(capture, {"solar-batch"}, file, now)
+            self.assertEqual(qualify(capture, {"solar-batch", "resource-batch"}, file, now)["status"], "boundary_no_change")
+
     def test_selects_the_missing_mixed_batch_as_a_unit(self):
         result = plan(event, boundary, archive, set(), {"solar-batch"}, now)
         self.assertEqual(result["pending_batches"], ["resource-batch"])

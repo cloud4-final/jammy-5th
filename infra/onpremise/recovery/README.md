@@ -92,6 +92,8 @@ B 승격 전의 마지막 재생 위치와 A 재연결 전의 처리 영수증�
 
 - `boundary_no_change`는 캡처한 모든 배치가 복귀 A DB에서 확인됐다는 뜻이다.
 - `boundary_archives_required`는 원본 채워 넣기 전 별도 검증이 필요한 배치 ID 목록이다. A 원본에 해당 배치의 전체 이벤트가 있음을 증명할 때까지 이 상태를 유지한다.
+- 승인된 조회기가 같은 회차의 `a-boundary-verified-input.json`에 현재 누락 배치의 `boundary`, 검증된 A 사본의 `archived_events`, 실제 B DB에서 조회한 ID `b_batches_checked` 및 존재한 ID `b_batches_present`를 기록하면 계획을 대조한다. 증빙 파일은 권한 `0600`으로 보관한다.
+- `boundary_source_digest_required`에서는 전환 전 처리기 해시를 확인할 수 없는 배치의 쓰기 승인을 만들지 않는다. 모든 누락 ID의 원본 해시·개수와 B 부재가 일치하면 `boundary_write_approval_required`로 계획 SHA-256과 이벤트 개수를 기록한다.
 - `boundary_capture_unavailable`와 `boundary_read_blocked`는 캡처 또는 읽기 근거를 확인할 수 없는 상태다. 이 경우 B 봉인 성공을 A 경계 확인의 근거로 사용하지 않는다.
 - 기존 B `apply first/rest`는 A 원본을 입력으로 받지 않는다. 경계 검사는 DB에 쓰지 않는다. A 원본에 대한 독립 사본, 원본 배치 전체 범위, 현재 운영 epoch, 쓰기 원복 조건을 확인한 뒤 승인 회차에서 별도 복구한다.
 - 신규 processor가 DB 영수증에 남긴 원본 개수와 이벤트 해시가 있으면 A 재연결 전 캡처에 함께 보존한다. 원본 대조 계획에서는 이벤트 ID의 UTF-8 바이트 길이, ID, 본문 SHA-256, 줄바꿈을 붙인 기록을 바이트 순서로 정렬한 뒤 합쳐 SHA-256을 대조한다. 근거가 없는 기존 영수증은 읽기 후보 판정을 유지한다.
