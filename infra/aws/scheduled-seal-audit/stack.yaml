@@ -1,0 +1,128 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One-time cloud audit of a closed JAMMY B archive hour
+Parameters:
+  Bucket:
+    Type: String
+    AllowedPattern: '[a-z0-9.-]{3,63}'
+  CodeKey:
+    Type: String
+    AllowedPattern: 'jammy-audit/code/[0-9a-f]{64}\.zip'
+  CodeVersion:
+    Type: String
+    MinLength: 1
+  RunId:
+    Type: String
+    AllowedPattern: '[a-z0-9-]{1,60}'
+  FailbackId:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9-]{1,80}'
+  ArchiveDate:
+    Type: String
+    AllowedPattern: '[0-9]{4}-[0-9]{2}-[0-9]{2}'
+  ArchiveHour:
+    Type: String
+    AllowedPattern: '(0[0-9]|1[0-9]|2[0-3])'
+  StartUtc:
+    Type: String
+    AllowedPattern: '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+Resources:
+  AuditLog:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}'
+      RetentionInDays: 7
+  AuditRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadOneClosedHour
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/jammy-meter/jammy-b/raw/profile=solar/dt=${ArchiveDate}/hour=${ArchiveHour}/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/jammy-meter/jammy-b/raw/profile=ess/dt=${ArchiveDate}/hour=${ArchiveHour}/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/jammy-meter/jammy-b/raw/profile=datacenter/dt=${ArchiveDate}/hour=${ArchiveHour}/*'
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/jammy-audit/b-seal/${RunId}/claim.json'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/jammy-audit/b-seal/${RunId}/result.json'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt AuditLog.Arn
+  Job:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      Handler: handler.lambda_handler
+      Runtime: python3.12
+      MemorySize: 256
+      Timeout: 120
+      Role: !GetAtt AuditRole.Arn
+      Code: {S3Bucket: !Ref Bucket, S3Key: !Ref CodeKey, S3ObjectVersion: !Ref CodeVersion}
+      Environment:
+        Variables:
+          AUDIT_BUCKET: !Ref Bucket
+          AUDIT_HOUR: !Sub '${ArchiveDate}T${ArchiveHour}:00:00+00:00'
+          FAILBACK_ID: !Ref FailbackId
+          RUN_ID: !Ref RunId
+  AsyncLimits:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref Job
+      Qualifier: '$LATEST'
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: 60
+  ScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Ref AWS::StackName
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref AWS::AccountId}
+              ArnLike: {'aws:SourceArn': !GetAtt ScheduleGroup.Arn}
+      Policies:
+        - PolicyName: InvokeOnlySealAudit
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt Job.Arn
+  Schedule:
+    Type: AWS::Scheduler::Schedule
+    DependsOn: AsyncLimits
+    Properties:
+      GroupName: !Ref ScheduleGroup
+      Name: !Ref AWS::StackName
+      ScheduleExpression: !Sub 'at(${StartUtc})'
+      ScheduleExpressionTimezone: UTC
+      State: ENABLED
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: !GetAtt Job.Arn
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub '{"run_id":"${RunId}"}'
+        RetryPolicy: {MaximumEventAgeInSeconds: 60, MaximumRetryAttempts: 0}
+Outputs:
+  Result:
+    Value: !Sub 's3://${Bucket}/jammy-audit/b-seal/${RunId}/result.json'
+  Function:
+    Value: !Ref Job
