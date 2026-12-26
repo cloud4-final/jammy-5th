@@ -118,6 +118,23 @@ emit_recovery_check "$2" 10 11
         self.assertEqual(report["status"], "waiting_for_verified_inputs")
         check.assert_not_called()
 
+    def test_b_seal_success_cannot_close_an_a_boundary_gap(self):
+        self.record["a_boundary_capture"] = {"a_receipts": [{"batch_id": "missing"}]}
+        seal = {"recovery_id": CASE, "status": "verify_published_b_archive", "plan_sha256": "b" * 64,
+                "live": {"status": "not_needed_b_sealed"}, "production_writes": 0}
+        boundary = {"recovery_id": CASE, "a_lease_epoch": 11, "status": "boundary_archives_required",
+                    "pending_batches": ["missing"], "production_writes": 0}
+        replies = (seal, boundary, {**boundary, "status": "boundary_no_change", "pending_batches": []})
+        with patch("subprocess.run", side_effect=[subprocess.CompletedProcess([], 0, json.dumps(reply))
+                                                    for reply in replies]) as run:
+            first = self.run_event()
+            self.assertTrue(first["b_check_complete"])
+            self.assertTrue(first["scan_complete"])
+            self.assertFalse(first["check_complete"])
+            self.assertEqual(first["a_boundary"]["pending_batches"], ["missing"])
+            self.assertTrue(self.run_event()["check_complete"])
+        self.assertEqual(run.call_count, 3)
+
     def test_incomplete_archive_runs_existing_planner_then_check(self):
         self.record["b_seal_status"] = "incomplete"
         case_dir = self.state / CASE

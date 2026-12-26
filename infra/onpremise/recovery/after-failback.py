@@ -177,6 +177,7 @@ def run(path, state_root, installation):
     fingerprint = sha256(content).hexdigest()
     with (case_dir / ".automatic-check.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        previous = {}
         if result_file.is_file():
             previous = json.loads(result_file.read_text())
             if previous["event_sha256"] != fingerprint:
@@ -185,10 +186,14 @@ def run(path, state_root, installation):
                 not event.get("a_boundary_capture") or previous.get("a_boundary", {}).get("status") == "boundary_no_change"
             ):
                 return previous
-        try:
-            result = automatic_check(event, case_dir, installation)
-        except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as error:
-            result = {"status": "check_blocked", "reason": type(error).__name__}
+        if previous.get("b_check_complete"):
+            result = {"status": previous["status"], "plan_sha256": previous["plan_sha256"],
+                      "check_complete": True}
+        else:
+            try:
+                result = automatic_check(event, case_dir, installation)
+            except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as error:
+                result = {"status": "check_blocked", "reason": type(error).__name__}
         if event.get("a_boundary_capture"):
             write_json(case_dir / "a-boundary-capture.json", event)
             try:
@@ -197,13 +202,21 @@ def run(path, state_root, installation):
                     text=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=45, check=True,
                 )
                 boundary = json.loads(process.stdout)
-                if boundary["recovery_id"] != case or boundary["production_writes"] != 0:
+                if (boundary["recovery_id"] != case or boundary["production_writes"] != 0
+                        or boundary.get("a_lease_epoch") != event["a_lease_epoch"]):
                     raise ValueError("The boundary reader returned an unexpected scope")
                 if boundary["status"] not in {"boundary_archives_required", "boundary_no_change"}:
                     raise ValueError("The boundary reader returned an unknown outcome")
                 result["a_boundary"] = boundary
             except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as error:
                 result["a_boundary"] = {"status": "boundary_read_blocked", "reason": type(error).__name__}
+        elif "a_boundary_capture" in event:
+            result["a_boundary"] = {"status": "boundary_capture_unavailable"}
+        if "a_boundary" in result:
+            result["b_check_complete"] = result.get("check_complete", False)
+            boundary_status = result["a_boundary"]["status"]
+            result["check_complete"] = result["b_check_complete"] and boundary_status == "boundary_no_change"
+            result["scan_complete"] = result["b_check_complete"] and boundary_status != "boundary_read_blocked"
         record = {**result, "recovery_id": case, "a_lease_epoch": event["a_lease_epoch"],
                   "event_sha256": fingerprint, "production_writes": 0}
         write_json(result_file, record)

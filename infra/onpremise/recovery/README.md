@@ -86,6 +86,15 @@ Kubernetes 연결과 함께 명령 종료 시 통로를 닫는다.
   완료된 읽기 확인은 기록을 재사용한다. epoch·회차·B 범위가 다르면 보류한다.
   운영 쓰기는 기존 `apply first`와 `apply rest` 단계에서 각각 승인한다.
 
+## A 전환 경계의 별도 검사
+
+B 승격 전의 마지막 재생 위치와 A 재연결 전의 처리 영수증을 같은 B epoch로 보존한다. A 복귀 뒤 읽기 전용으로 `processed_batches`를 대조한다. B 봉인 검사가 성공해도 경계 확인은 별도로 표시한다.
+
+- `boundary_no_change`는 캡처한 모든 배치가 복귀 A DB에서 확인됐다는 뜻이다.
+- `boundary_archives_required`는 원본 채워 넣기 전 별도 검증이 필요한 배치 ID 목록이다. A 원본에 해당 배치의 전체 이벤트가 있음을 증명할 때까지 이 상태를 유지한다.
+- `boundary_capture_unavailable`와 `boundary_read_blocked`는 캡처 또는 읽기 근거를 확인할 수 없는 상태다. 이 경우 B 봉인 성공을 A 경계 확인의 근거로 사용하지 않는다.
+- 기존 B `apply first/rest`는 A 원본을 입력으로 받지 않는다. 경계 검사는 DB에 쓰지 않는다. A 원본에 대한 독립 사본, 원본 배치 전체 범위, 현재 운영 epoch, 쓰기 원복 조건을 확인한 뒤 승인 회차에서 별도 복구한다.
+
 ## 복구 관측기
 
 운영자 Mac에서 `python3 dr_watch.py watch --ssh-config <설정 파일> --target <SSH 별칭> --state-dir <기록 디렉터리>`를 실행한다. 별칭은 이미 검증된 관측 허브와 SSH 호스트 키를 사용한다. 허브에서 VictoriaMetrics를 읽고, Mac의 `status.json`을 갱신한다. `events.jsonl`에는 상태나 사유가 바뀐 경우만 남는다.

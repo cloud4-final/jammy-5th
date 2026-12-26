@@ -388,13 +388,14 @@ capture_old_a_boundary() {
         and processed_at <= '$lower'::timestamptz + interval '15 minutes'
       order by processed_at, batch_id limit 129)
     select json_build_object('a_receipts', coalesce(json_agg(json_build_object(
-      'batch_id', batch_id, 'processed_at_utc', processed_at) order by processed_at, batch_id), '[]'))
+      'batch_id', batch_id, 'processed_at_utc', processed_at) order by processed_at, batch_id), '[]'),
+      'captured_at_utc', clock_timestamp())
     from recent having not pg_is_in_recovery() and count(*) <= 128") || return 1
   [ -n "$result" ] || return 1
   staged=$(mktemp "$STATE/.old-a-boundary-XXXXXXXX") || return 1
-  if ! jq -ce --argjson b "$marker" --arg captured "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  if ! jq -ce --argjson b "$marker" \
        '{b_lease_epoch:$b.b_lease_epoch,last_b_replay_at_utc:$b.replayed_at_utc,
-         replay_lsn:$b.replay_lsn,captured_at_utc:$captured,a_receipts:.a_receipts}' <<<"$result" > "$staged"; then
+         replay_lsn:$b.replay_lsn,captured_at_utc:.captured_at_utc,a_receipts:.a_receipts}' <<<"$result" > "$staged"; then
     rm -f "$staged"
     return 1
   fi
