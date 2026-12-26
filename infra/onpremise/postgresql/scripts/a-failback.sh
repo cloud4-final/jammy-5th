@@ -383,12 +383,17 @@ capture_old_a_boundary() {
   receipt="$STATE/old-a-boundary-epoch-$epoch.json"
   [ ! -e "$receipt" ] || return 0
   result=$(pq db-main "with recent as materialized (
-      select batch_id, processed_at from jammy.processed_batches
+      select batch_id, processed_at,
+        to_jsonb(processed_batches)->'source_event_count' as source_event_count,
+        to_jsonb(processed_batches)->'source_events_sha256' as source_events_sha256
+      from jammy.processed_batches
       where consumer='processor' and processed_at >= '$lower'::timestamptz
         and processed_at <= '$lower'::timestamptz + interval '15 minutes'
       order by processed_at, batch_id limit 129)
     select json_build_object('a_receipts', coalesce(json_agg(json_build_object(
-      'batch_id', batch_id, 'processed_at_utc', processed_at) order by processed_at, batch_id), '[]'),
+      'batch_id', batch_id, 'processed_at_utc', processed_at,
+      'source_event_count', source_event_count, 'source_events_sha256', source_events_sha256)
+      order by processed_at, batch_id), '[]'),
       'captured_at_utc', clock_timestamp())
     from recent having not pg_is_in_recovery() and count(*) <= 128") || return 1
   [ -n "$result" ] || return 1
