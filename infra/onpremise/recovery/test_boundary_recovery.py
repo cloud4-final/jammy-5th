@@ -1,7 +1,7 @@
 from datetime import datetime
 import unittest
 
-from boundary_recovery import plan
+from boundary_recovery import archive_digest, plan
 
 
 now = datetime.fromisoformat("2026-12-25T16:00:00+00:00")
@@ -40,6 +40,21 @@ class BoundaryRecoveryTest(unittest.TestCase):
         result = plan(event, boundary, archive, set(), {"solar-batch", "resource-batch"}, now)
         self.assertEqual(result["status"], "boundary_no_change")
         self.assertEqual(result["events"], [])
+
+    def test_matches_archive_payloads_against_the_committed_digest(self):
+        original = boundary["a_only_receipts"][1]
+        capture = {**event, "a_boundary_capture": {
+            "last_b_replay_at_utc": boundary["last_b_replay_at_utc"],
+            "b_lease_epoch": boundary["b_lease_epoch"], "captured_at_utc": "2026-12-25T15:45:00Z",
+            "a_receipts": [boundary["a_only_receipts"][0], {
+                **original, "source_event_count": 2, "source_events_sha256": archive_digest(archive[1:]),
+            }],
+        }}
+        result = plan(capture, boundary, archive, set(), {"solar-batch"}, now)
+        self.assertEqual(result["source_evidence_verified"], ["resource-batch"])
+        different = [*archive[:2], {**archive[2], "payload_sha256": "b" * 64}]
+        with self.assertRaisesRegex(ValueError, "committed source digest"):
+            plan(capture, boundary, different, set(), {"solar-batch"}, now)
 
     def test_missing_b_history_is_an_unknown_outcome(self):
         with self.assertRaisesRegex(ValueError, "B's write history"):

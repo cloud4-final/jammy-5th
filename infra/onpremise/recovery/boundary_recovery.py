@@ -14,6 +14,24 @@ WINDOW_LIMIT = timedelta(minutes=15)
 RECEIPT_LIFETIME = timedelta(hours=22)
 
 
+def captured_digest(record):
+    count = record.get("source_event_count")
+    digest = record.get("source_events_sha256")
+    if count is None and digest is None:
+        return None
+    if type(count) is not int or not 1 <= count <= 1000 or not isinstance(digest, str) or not HASH.fullmatch(digest):
+        raise ValueError("Invalid independent source evidence")
+    return count, digest
+
+
+def archive_digest(rows):
+    entries = []
+    for row in rows:
+        identifier = row["event_id"].encode()
+        entries.append(str(len(identifier)).encode() + b":" + identifier + row["payload_sha256"].encode() + b"\n")
+    return sha256(b"".join(sorted(entries))).hexdigest()
+
+
 def timestamp(value):
     instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if instant.tzinfo is None:
@@ -37,6 +55,7 @@ def captured_batches(event, now):
         raise ValueError("The old A capture is not a bounded receipt list")
     batch_ids = set()
     for record in receipts:
+        captured_digest(record)
         batch = record["batch_id"]
         if (not BATCH.fullmatch(batch) or batch in batch_ids
                 or not lower <= timestamp(record["processed_at_utc"]) <= min(lower + WINDOW_LIMIT, observed)):
@@ -60,7 +79,13 @@ def plan(event, evidence, archived_events, b_batches, a_batches, now):
     receipts = evidence["a_only_receipts"]
     if len(receipts) > 128:
         raise ValueError("The boundary capture contains too many batches")
+    capture = event.get("a_boundary_capture")
+    captured = {}
+    if capture:
+        captured_batches(event, now)
+        captured = {receipt["batch_id"]: receipt for receipt in capture["a_receipts"]}
     expected = {}
+    independent = {}
     for receipt in receipts:
         batch = receipt["batch_id"]
         if (not BATCH.fullmatch(batch) or batch in expected
@@ -68,6 +93,13 @@ def plan(event, evidence, archived_events, b_batches, a_batches, now):
                 or type(receipt["events"]) is not int or not 1 <= receipt["events"] <= 1000):
             raise ValueError("Invalid old A processor receipt")
         expected[batch] = receipt["events"]
+        if capture and (batch not in captured or timestamp(captured[batch]["processed_at_utc"]) != timestamp(receipt["processed_at_utc"])):
+            raise ValueError("Archive evidence is outside the pre-rejoin capture")
+        committed = captured_digest(captured[batch]) if capture else None
+        if committed is not None:
+            if committed[0] != receipt["events"]:
+                raise ValueError("Archive evidence disagrees with the committed event count")
+            independent[batch] = committed[1]
     if set(b_batches) - set(expected) or set(a_batches) - set(expected):
         raise ValueError("Readback returned batches outside the boundary capture")
     missing = set(expected) - set(a_batches)
@@ -92,9 +124,12 @@ def plan(event, evidence, archived_events, b_batches, a_batches, now):
         events[batch][identifier] = row
     if any(len(events[batch]) != count for batch, count in expected.items()):
         raise ValueError("The archive rows do not cover the old A receipt exactly")
+    if any(archive_digest(events[batch].values()) != digest for batch, digest in independent.items()):
+        raise ValueError("The archive content differs from the committed source digest")
     selected = [events[batch][key] for batch in sorted(missing) for key in sorted(events[batch])]
     result = {"recovery_id": event["recovery_id"], "a_lease_epoch": event["a_lease_epoch"],
               "status": "boundary_repair_candidates" if selected else "boundary_no_change",
-              "pending_batches": sorted(missing), "events": selected, "production_writes": 0}
+              "pending_batches": sorted(missing), "events": selected, "production_writes": 0,
+              "source_evidence_verified": sorted(independent)}
     content = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return {**result, "plan_sha256": sha256(content.encode()).hexdigest()}
