@@ -139,11 +139,69 @@ def approved_early_rows(normal, early_rows, contract, observed_seals):
             "added_event_ids_sha256": checksum}
 
 
-def commit_hour(client, pool, folder, start, source, contract=None):
+def reviewed_b_supplement(path, spec, start):
+    raw = path.read_bytes()
+    checksum = sha256(raw).hexdigest()
+    if checksum != spec["rows_sha256"]:
+        raise HourConflict("B recovery rows do not match the reviewed checksum")
+    bundle = json.loads(raw)
+    seal = bundle["source_seal_sha256"]
+    if seal != spec["seal_sha256"] or not re.fullmatch(r"[0-9a-f]{64}", seal):
+        raise HourConflict("B recovery source seal does not match the review")
+    hour = start.strftime("%Y-%m-%dT%H")
+    start_ms = int(start.timestamp()) * 1000
+    rows, slots = {}, {}
+    for row in bundle["rows"]:
+        if (set(row) != set(SCHEMA.names) or row["utc_hour"] != hour
+                or type(row["event_time_ms"]) is not int or not start_ms <= row["event_time_ms"] < start_ms + 3600000
+                or type(row["power_w"]) is not int or not re.fullmatch(r"[0-9a-f]{64}", row["body_sha256"])):
+            raise HourConflict("B recovery row is outside the reviewed schema or hour")
+        event = row["event_id"]
+        if not isinstance(event, str) or not event or event in rows:
+            raise HourConflict("empty or duplicate event ID in B recovery rows")
+        rows[event] = row
+        slot = (row["asset"], (row["event_time_ms"] - start_ms) // 5000)
+        slots.setdefault(slot, []).append(event)
+
+    excluded = spec["excluded_trial_event"]
+    if not excluded.startswith("jammy-flex-live-tenant-test-") or excluded not in rows:
+        raise HourConflict("reviewed B trial event is absent or invalid")
+    trial = rows[excluded]
+    slot = (trial["asset"], (trial["event_time_ms"] - start_ms) // 5000)
+    others = set(slots[slot]) - {excluded}
+    if len(others) != 1 or not next(iter(others)).startswith("solarsim-"):
+        raise HourConflict("B trial event does not share its slot with one operational sample")
+    del rows[excluded]
+    return rows, {
+        "source_seal_sha256": seal, "rows_sha256": checksum, "excluded_trial_event": excluded,
+        "included_rows": len(rows),
+    }
+
+
+def merge_reviewed_b(unique, supplement, start, assets):
+    if any(unique[key] != supplement[key] for key in unique.keys() & supplement.keys()):
+        raise HourConflict("a B recovery event conflicts with an A event")
+    merged = unique | supplement
+    start_ms = int(start.timestamp()) * 1000
+    observed = {(row["asset"], (row["event_time_ms"] - start_ms) // 5000) for row in merged.values()}
+    expected = {(asset, slot) for asset in assets for slot in range(720)}
+    if observed != expected or len(merged) != len(expected):
+        raise HourConflict("A and B recovery rows do not cover each reviewed five-second slot exactly once")
+    return merged
+
+
+def commit_hour(client, pool, folder, start, source, contract=None, recovery_path=None):
     hour = start.strftime("%H")
     pointer = folder / f"hour-{hour}.json"
     previous = json.loads(pointer.read_text()) if pointer.exists() else None
-    seals, owners, seal_id, early = source
+    seals, owners, a_seal_id, early = source
+    spec = (contract or {}).get("b_recovery")
+    recovery_proof = {}
+    seal_id = a_seal_id
+    if spec is not None:
+        supplement, evidence = reviewed_b_supplement(recovery_path, spec, start)
+        recovery_proof["b_recovery"] = {**evidence, "assets": spec["assets"]}
+        seal_id = digest({"a_seal_id": a_seal_id, **recovery_proof})
     if previous and previous["seal_id"] == seal_id:
         verified_snapshot(folder, previous)
         return previous, 0
@@ -162,6 +220,8 @@ def commit_hour(client, pool, folder, start, source, contract=None):
         unique, objects = normal | delayed, sorted(normal_files + delayed_files)
     else:
         unique, objects = hour_rows(client, pool, start, seals, owners)
+    if spec is not None:
+        unique = merge_reviewed_b(unique, supplement, start, spec["assets"])
     source_files = {key: (checksum, manifest) for key, checksum, manifest in objects}
     previous_id, old_count = None, 0
     if previous:
@@ -174,12 +234,12 @@ def commit_hour(client, pool, folder, start, source, contract=None):
             raise ValueError(f"new seal would replace an immutable object in hour {hour}")
         old_count = len(original)
 
-    if hour_source(client, start)[2] != seal_id:
+    if hour_source(client, start)[2] != a_seal_id:
         raise ValueError(f"source seal changed while reading hour {hour}")
-    input_id = digest({"utc_hour": start.isoformat(), "seals": seals, "objects": objects})
+    input_id = digest({"utc_hour": start.isoformat(), "seals": seals, "objects": objects, **recovery_proof})
     receipt = {
         "hour": hour, "input_id": input_id, "previous_id": previous_id, "seal_id": seal_id,
-        "unique_events": len(unique), "objects": [list(item) for item in objects], **early_proof,
+        "unique_events": len(unique), "objects": [list(item) for item in objects], **early_proof, **recovery_proof,
     }
     path = snapshot_path(folder, receipt)
     rows = [unique[key] for key in sorted(unique)]
@@ -206,7 +266,7 @@ def run(client, root, day):
         contracts = plan["hours"]
     manifest = folder / "daily.json"
     if not manifest.exists():
-        return collect_day(client, folder, day, midnight, contracts)
+        return collect_day(client, folder, day, midnight, contracts, reviewed.parent)
 
     # Existing readers may keep using the published manifest while a revision is built.
     with tempfile.TemporaryDirectory(dir=folder, prefix=".candidate-") as candidate:
@@ -215,7 +275,7 @@ def run(client, root, day):
             if archived.is_file() and archived.suffix in {".json", ".parquet"}:
                 os.link(archived, staging / archived.name)
 
-        result = collect_day(client, staging, day, midnight, contracts)
+        result = collect_day(client, staging, day, midnight, contracts, reviewed.parent)
         if result["status"] != "published":
             return result
 
@@ -236,7 +296,7 @@ def run(client, root, day):
         return result
 
 
-def collect_day(client, folder, day, midnight, contracts):
+def collect_day(client, folder, day, midnight, contracts, reviewed):
     sources, missing, held = [], [], []
     for hour in range(24):
         start = midnight + timedelta(hours=hour)
@@ -255,7 +315,9 @@ def collect_day(client, folder, day, midnight, contracts):
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         for start, source in sources:
             try:
-                receipt, count = commit_hour(client, pool, folder, start, source, contracts.get(start.strftime("%H")))
+                hour = start.strftime("%H")
+                recovery_path = reviewed / f"{day}-{hour}-b-recovery.json"
+                receipt, count = commit_hour(client, pool, folder, start, source, contracts.get(hour), recovery_path)
             except HourConflict as error:
                 raise HourConflict(f"{start:%H} UTC: {error}") from error
             except EarlySeal:

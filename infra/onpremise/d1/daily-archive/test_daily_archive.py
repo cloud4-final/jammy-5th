@@ -84,6 +84,50 @@ class StoredGarage:
 
 
 class DailyArchiveTest(unittest.TestCase):
+    def test_reviewed_b_supplement_fills_slots_and_preserves_raw_trial(self):
+        client = StoredGarage()
+        for hour in range(24):
+            client.fake_hour(hour)
+        start = datetime.combine(DAY, datetime.min.time(), timezone.utc)
+        start_ms = int(start.timestamp()) * 1000
+        trial = "jammy-flex-live-tenant-test-fixture"
+        rows = [
+            {"event_id": f"solarsim-fixture-{slot}", "asset": "d1-fixture",
+             "utc_hour": f"{DAY}T00", "event_time_ms": start_ms + slot * 5000,
+             "power_w": 0, "body_sha256": "3" * 64}
+            for slot in range(1, 720)
+        ]
+        rows.append({**rows[0], "event_id": trial})
+        with tempfile.TemporaryDirectory(prefix="jammy-d1-b-recovery-") as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            reviewed = root / "reviewed"
+            reviewed.mkdir()
+            bundle = reviewed / f"{DAY}-00-b-recovery.json"
+            raw = json.dumps({"source_seal_sha256": "a" * 64, "rows": rows}).encode()
+            bundle.write_bytes(raw)
+            spec = {"seal_sha256": "a" * 64, "rows_sha256": sha256(raw).hexdigest(),
+                    "excluded_trial_event": trial, "assets": ["d1-fixture"]}
+            plan = reviewed / f"{DAY}.json"
+            plan.write_text(json.dumps({"day_utc": str(DAY), "hours": {"00": {"b_recovery": spec}}}))
+            result = run(client, state, DAY)
+            self.assertEqual((result["status"], result["unique_events"]), ("published", 743))
+            archive = state / str(DAY)
+            pointer = archive / "hour-00.json"
+            receipt = json.loads(pointer.read_text())
+            self.assertEqual(receipt["b_recovery"]["excluded_trial_event"], trial)
+            self.assertEqual(receipt["b_recovery"]["included_rows"], 719)
+            table = parquet.read_table(archive / f"00-{receipt['input_id']}.parquet")
+            self.assertNotIn(trial, table["event_id"].to_pylist())
+            self.assertEqual(bundle.read_bytes(), raw)
+            self.assertEqual(run(client, state, DAY)["status"], "already_published")
+
+            bundle.write_bytes(raw + b"\n")
+            with self.assertRaisesRegex(ValueError, "reviewed checksum"):
+                run(client, state, DAY)
+            self.assertEqual(json.loads(pointer.read_text()), receipt)
+
     def test_model_input_requires_published_version_and_checks_coverage_and_tampering(self):
         client = StoredGarage()
         for hour in range(24):
