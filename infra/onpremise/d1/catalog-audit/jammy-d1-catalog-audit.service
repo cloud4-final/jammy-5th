@@ -1,0 +1,12 @@
+[Unit]
+Description=Run a due JAMMY D1 Iceberg catalog audit
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=%h/jammy/d1-iceberg/deps
+ExecStart=%h/jammy/d1-daily-archive/.venv/bin/python -B %h/jammy/d1-catalog-audit/current/schedule.py tick
+TimeoutStartSec=45
+CPUQuota=100%
+MemoryMax=384M
+NoNewPrivileges=true
+UMask=0077
