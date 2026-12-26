@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from math import isfinite
+import os
 import re
 
 
@@ -133,3 +134,40 @@ def plan(event, evidence, archived_events, b_batches, a_batches, now):
               "source_evidence_verified": sorted(independent)}
     content = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return {**result, "plan_sha256": sha256(content.encode()).hexdigest()}
+
+
+def qualify(event, present, path, now):
+    """Surface the exact repair plan if a bounded, operator-owned archive proof is available."""
+    captured = captured_batches(event, now)
+    if set(present) - captured:
+        raise ValueError("Unexpected A batch in boundary readback")
+    missing = captured - set(present)
+    result = {"recovery_id": event["recovery_id"], "a_lease_epoch": event["a_lease_epoch"],
+              "status": "boundary_archives_required" if missing else "boundary_no_change",
+              "checked_batches": len(captured), "pending_batches": sorted(missing), "production_writes": 0}
+    if not missing or not path.exists():
+        return result
+    info = path.stat()
+    if path.is_symlink() or not path.is_file() or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 8 << 20:
+        raise ValueError("The archive proof must be a bounded private file")
+    proof = json.loads(path.read_bytes())
+    if set(proof) != {"boundary", "archived_events", "b_batches_checked", "b_batches_present"}:
+        raise ValueError("Unexpected archive proof keys")
+    seen, in_b = proof["b_batches_checked"], proof["b_batches_present"]
+    if (not isinstance(seen, list) or not isinstance(in_b, list)
+            or len(seen) > 128 or len(in_b) > 128
+            or set(seen) != missing or set(in_b) - missing):
+        raise ValueError("The B DB proof does not cover the current missing A batches")
+    boundary = proof["boundary"]
+    receipts = boundary["a_only_receipts"]
+    if (len(receipts) != len(missing) or {row["batch_id"] for row in receipts} != missing
+            or timestamp(boundary["last_b_replay_at_utc"])
+            != timestamp(event["a_boundary_capture"]["last_b_replay_at_utc"])):
+        raise ValueError("The archive proof does not match the captured gap")
+    proposed = plan(event, boundary, proof["archived_events"], set(in_b), set(), now)
+    if proposed["pending_batches"] != sorted(missing) or set(proposed["source_evidence_verified"]) != missing:
+        result["status"] = "boundary_source_digest_required"
+        return result
+    result.update(status="boundary_write_approval_required", plan_sha256=proposed["plan_sha256"],
+                  plan_events=len(proposed["events"]))
+    return result

@@ -104,14 +104,15 @@ def main():
     if args.command == "check-boundary":
         from datetime import datetime, timezone
 
-        from boundary_recovery import captured_batches
+        from boundary_recovery import captured_batches, qualify
         from recovery_driver import check_a_db, open_a_db
 
         event_path = Path.home() / "jammy-recovery" / args.recovery_id / "a-boundary-capture.json"
         event = json.loads(event_path.read_text())
         if event["recovery_id"] != args.recovery_id or event["a_lease_epoch"] != int(args.value):
             parser.error("This capture does not match the recovery ID and lease epoch")
-        ids = captured_batches(event, datetime.now(timezone.utc))
+        observed = datetime.now(timezone.utc)
+        ids = captured_batches(event, observed)
         os.environ["JAMMY_RECOVERY_A_DSN"] = runtime["JAMMY_RECOVERY_A_DSN"]
         with a_reader_tunnel(settings, paths["JAMMY_RECOVERY_A_DSN"]), open_a_db() as connection:
             if not check_a_db(connection):
@@ -120,10 +121,7 @@ def main():
                 "SELECT batch_id FROM jammy.processed_batches WHERE consumer = %s AND batch_id = ANY(%s)",
                 ("processor", sorted(ids)),
             )}
-        missing = sorted(ids - present)
-        print(json.dumps({"recovery_id": args.recovery_id, "a_lease_epoch": int(args.value),
-                          "status": "boundary_archives_required" if missing else "boundary_no_change",
-                          "checked_batches": len(ids), "pending_batches": missing, "production_writes": 0}))
+        print(json.dumps(qualify(event, present, directory / "a-boundary-verified-input.json", observed)))
         return 0
     with ExitStack() as stack:
         for site in ("B", "A"):

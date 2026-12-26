@@ -205,7 +205,8 @@ def run(path, state_root, installation):
                 if (boundary["recovery_id"] != case or boundary["production_writes"] != 0
                         or boundary.get("a_lease_epoch") != event["a_lease_epoch"]):
                     raise ValueError("The boundary reader returned an unexpected scope")
-                if boundary["status"] not in {"boundary_archives_required", "boundary_no_change"}:
+                if boundary["status"] not in {"boundary_archives_required", "boundary_no_change",
+                                              "boundary_source_digest_required", "boundary_write_approval_required"}:
                     raise ValueError("The boundary reader returned an unknown outcome")
                 result["a_boundary"] = boundary
             except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as error:
