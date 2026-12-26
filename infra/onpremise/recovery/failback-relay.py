@@ -68,8 +68,10 @@ def receive(host, jump, identity_file):
             raise ValueError("Invalid failback receipt name from relay")
         case = name.removeprefix("a-recovered-").removesuffix(".json")
         result = home / "jammy-recovery" / case / "automatic-check.json"
-        if result.is_file() and json.loads(result.read_text()).get("check_complete"):
-            continue
+        if result.is_file():
+            progress = json.loads(result.read_text())
+            if progress.get("check_complete") or progress.get("scan_complete"):
+                continue
         content = subprocess.check_output([*ssh, REMOTE, "read", name], timeout=15)
         if len(content) > MAX_EVENT_SIZE:
             raise ValueError("Failback receipt exceeds the size limit")

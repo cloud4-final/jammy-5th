@@ -65,14 +65,19 @@ def tunnel(site, kubectl, secret_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("check", "apply"))
+    parser.add_argument("command", choices=("check", "apply", "check-boundary"))
     parser.add_argument("recovery_id")
     parser.add_argument("value", help="A epoch for check or first/rest stage for apply")
     parser.add_argument("approval", nargs="?")
+    parser.add_argument("--boundary", action="store_true")
     args = parser.parse_args()
+    if args.boundary:
+        if args.command != "check":
+            parser.error("--boundary requires the read-only check command")
+        args.command = "check-boundary"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", args.recovery_id):
         parser.error("Invalid recovery ID")
-    if args.command == "check" and (not args.value.isdecimal() or args.approval):
+    if args.command in {"check", "check-boundary"} and (not args.value.isdecimal() or args.approval):
         parser.error("check expects a recovery ID and epoch")
     if args.command == "apply" and (args.value not in {"first", "rest"}
                                     or not re.fullmatch(r"[a-f0-9]{64}", args.approval or "")):
@@ -96,6 +101,30 @@ def main():
             runtime[name] = str(path)
     driver = ["--driver", str(release / "recovery_driver.py")]
     options = ["--epoch", args.value] if args.command == "check" else ["--stage", args.value, "--approve", args.approval]
+    if args.command == "check-boundary":
+        from datetime import datetime, timezone
+
+        from boundary_recovery import captured_batches
+        from recovery_driver import check_a_db, open_a_db
+
+        event_path = Path.home() / "jammy-recovery" / args.recovery_id / "a-boundary-capture.json"
+        event = json.loads(event_path.read_text())
+        if event["recovery_id"] != args.recovery_id or event["a_lease_epoch"] != int(args.value):
+            parser.error("This capture does not match the recovery ID and lease epoch")
+        ids = captured_batches(event, datetime.now(timezone.utc))
+        os.environ["JAMMY_RECOVERY_A_DSN"] = runtime["JAMMY_RECOVERY_A_DSN"]
+        with a_reader_tunnel(settings, paths["JAMMY_RECOVERY_A_DSN"]), open_a_db() as connection:
+            if not check_a_db(connection):
+                raise ValueError("A is not the primary or the recovery connection is not read-only")
+            present = {row[0] for row in connection.execute(
+                "SELECT batch_id FROM jammy.processed_batches WHERE consumer = %s AND batch_id = ANY(%s)",
+                ("processor", sorted(ids)),
+            )}
+        missing = sorted(ids - present)
+        print(json.dumps({"recovery_id": args.recovery_id, "a_lease_epoch": int(args.value),
+                          "status": "boundary_archives_required" if missing else "boundary_no_change",
+                          "checked_batches": len(ids), "pending_batches": missing, "production_writes": 0}))
+        return 0
     with ExitStack() as stack:
         for site in ("B", "A"):
             command = stack.enter_context(tunnel(site, settings["kubectl"], home / "jammy-handover-secrets"))
