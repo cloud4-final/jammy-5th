@@ -275,7 +275,7 @@ def run(client, root, day):
             if archived.is_file() and archived.suffix in {".json", ".parquet"}:
                 os.link(archived, staging / archived.name)
 
-        result = collect_day(client, staging, day, midnight, contracts, reviewed.parent)
+        result = collect_day(client, staging, day, midnight, contracts, reviewed.parent, revision=True)
         if result["status"] != "published":
             return result
 
@@ -296,10 +296,12 @@ def run(client, root, day):
         return result
 
 
-def collect_day(client, folder, day, midnight, contracts, reviewed):
-    sources, missing, held = [], [], []
+def collect_day(client, folder, day, midnight, contracts, reviewed, *, revision=False):
+    sources, missing, held, deferred = [], [], [], []
+    budget = MAX_DAILY_FILES
     for hour in range(24):
         start = midnight + timedelta(hours=hour)
+        tag = start.strftime("%H")
         try:
             source = hour_source(client, start)
         except MissingSeal:
@@ -307,9 +309,21 @@ def collect_day(client, folder, day, midnight, contracts, reviewed):
         except EarlySeal:
             held.append(hour)
         else:
+            pointer = folder / f"hour-{tag}.json"
+            prior = json.loads(pointer.read_text()) if pointer.exists() else {}
+            contract = contracts.get(tag, {})
+            # commit_hour verifies the local snapshot and skips Garage data
+            # downloads when the ordinary source seal matches the checkpoint.
+            to_read = 0 if not contract.get("b_recovery") and prior.get("seal_id") == source[2] else len(source[1])
+            if to_read > MAX_DAILY_FILES:
+                raise ValueError(f"{hour:02} UTC exceeds the validated Garage file limit")
+            if to_read > budget:
+                deferred.append(hour)
+                continue
+            budget -= to_read
             sources.append((start, source))
-    if sum(len(source[1]) for _, source in sources) > MAX_DAILY_FILES:
-        raise ValueError("day exceeds the validated Garage file limit")
+    if revision and deferred:
+        raise ValueError("daily revision exceeds the validated Garage file limit")
 
     added, receipts = 0, []
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
@@ -329,6 +343,8 @@ def collect_day(client, folder, day, midnight, contracts, reviewed):
         "day_utc": str(day), "completed_hours": len(receipts), "missing_hours_utc": missing,
         "early_seal_hours_utc": sorted(held), "new_events": added,
     }
+    if deferred:
+        return {**result, "deferred_hours_utc": deferred, "status": "waiting_for_download_budget"}
     if missing or held:
         return {**result, "status": "waiting_for_seals"}
 

@@ -84,6 +84,24 @@ class StoredGarage:
 
 
 class DailyArchiveTest(unittest.TestCase):
+    def test_new_day_resumes_verified_hours_without_exceeding_download_budget(self):
+        client = StoredGarage()
+        for hour in range(24):
+            client.fake_hour(hour)
+        with tempfile.TemporaryDirectory() as tmp, patch("daily_archive.MAX_DAILY_FILES", 24):
+            state = Path(tmp)
+            first = run(client, state, DAY)
+            self.assertEqual(first["status"], "waiting_for_download_budget")
+            self.assertEqual(first["completed_hours"], 12)
+            self.assertEqual(first["deferred_hours_utc"], list(range(12, 24)))
+            self.assertEqual(len(client.parquet_reads), 24)
+            self.assertFalse((state / str(DAY) / "daily.json").exists())
+            client.parquet_reads.clear()
+            last = run(client, state, DAY)
+            self.assertEqual((last["status"], last["unique_events"]), ("published", 24))
+            self.assertEqual(len(client.parquet_reads), 24)
+            self.assertTrue(all(int(key.split("/hour=")[1][:2]) >= 12 for key in client.parquet_reads))
+
     def test_reviewed_b_supplement_fills_slots_and_preserves_raw_trial(self):
         client = StoredGarage()
         for hour in range(24):
