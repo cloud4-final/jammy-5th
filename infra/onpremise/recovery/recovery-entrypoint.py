@@ -9,13 +9,19 @@ import re
 import socket
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 
 SITE = {"A": ("jammy-main", "10.11.10.1"), "B": ("jammy-b2", "10.21.20.1")}
 A_DB_DESTINATION = "daji@10.11.11.1"
 A_DB_PROXY = "daji@jammy-main"
-A_DB_FORWARD = "127.0.0.1:15432:127.0.0.1:5432"
+A_DB_PORT_ENV = "JAMMY_RECOVERY_A_TUNNEL_PORT"
+
+
+def loopback_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 @contextmanager
@@ -28,16 +34,36 @@ def a_reader_tunnel(settings, dsn):
 
     with TemporaryDirectory(prefix="jammy-recovery-db-", dir="/tmp") as tmp:
         control = str(Path(tmp) / "ssh")
-        subprocess.run(
-            ["ssh", "-M", "-S", control, "-fnNT", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
-             "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=yes",
-             "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", f"UserKnownHostsFile={known_hosts}",
-             "-J", A_DB_PROXY, "-L", A_DB_FORWARD, A_DB_DESTINATION],
-            check=True, timeout=12, stdin=subprocess.DEVNULL,
-        )
+        for attempt in range(3):
+            port = str(loopback_port())
+            forward = f"127.0.0.1:{port}:127.0.0.1:5432"
+            # The background SSH process can retain stderr. A pipe would block
+            # the parent while waiting for EOF after the tunnel is ready.
+            with TemporaryFile() as diagnostic:
+                try:
+                    subprocess.run(
+                        ["ssh", "-M", "-S", control, "-fnNT", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+                         "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=yes",
+                         "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", f"UserKnownHostsFile={known_hosts}",
+                         "-J", A_DB_PROXY, "-L", forward, A_DB_DESTINATION],
+                        check=True, timeout=12, stdin=subprocess.DEVNULL, stderr=diagnostic,
+                        env={**os.environ, "LC_ALL": "C"},
+                    )
+                except subprocess.CalledProcessError as error:
+                    diagnostic.seek(0)
+                    if attempt == 2 or b"Address already in use" not in diagnostic.read(16384):
+                        raise RuntimeError("A database SSH forwarding failed") from error
+                else:
+                    break
+        previous = os.environ.get(A_DB_PORT_ENV)
+        os.environ[A_DB_PORT_ENV] = port
         try:
-            yield
+            yield int(port)
         finally:
+            if previous is None:
+                os.environ.pop(A_DB_PORT_ENV, None)
+            else:
+                os.environ[A_DB_PORT_ENV] = previous
             subprocess.run(["ssh", "-S", control, "-O", "exit", A_DB_DESTINATION],
                            check=False, timeout=8, capture_output=True)
 
@@ -47,9 +73,7 @@ def tunnel(site, kubectl, secret_dir):
     host, endpoint = SITE[site]
     remote = f"daji@{host}"
     with TemporaryDirectory(prefix=f"jammy-recovery-{site.lower()}-", dir="/tmp") as tmp:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+        port = loopback_port()
         control = str(Path(tmp) / "ssh")
         subprocess.run(["ssh", "-M", "-S", control, "-fnNT", "-o", "BatchMode=yes",
                         "-o", "ConnectTimeout=6", "-o", "ExitOnForwardFailure=yes",
