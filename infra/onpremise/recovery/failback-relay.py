@@ -2,6 +2,7 @@
 """Pass A return receipts between the operator and the approved read-only checker."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,28 @@ def publish(root, payload):
     return name
 
 
+def needs_check(directory, now):
+    result = directory / "automatic-check.json"
+    if not result.is_file():
+        return True
+    progress = json.loads(result.read_text())
+    if progress.get("check_complete"):
+        return False
+    if not progress.get("scan_complete"):
+        return True
+    from boundary_recovery import archive_proof_fingerprint, captured_batches
+
+    fingerprint = archive_proof_fingerprint(directory)
+    if not fingerprint or fingerprint == progress.get("boundary_proof_sha256"):
+        return False
+    try:
+        event = json.loads((directory / "a-boundary-capture.json").read_text())
+        captured_batches(event, now)
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
 def receive(host, jump, identity_file):
     home = Path.home()
     checker = home / ".local/share/jammy-recovery/current/after-failback.py"
@@ -67,11 +90,8 @@ def receive(host, jump, identity_file):
         if not NAME.fullmatch(name):
             raise ValueError("Invalid failback receipt name from relay")
         case = name.removeprefix("a-recovered-").removesuffix(".json")
-        result = home / "jammy-recovery" / case / "automatic-check.json"
-        if result.is_file():
-            progress = json.loads(result.read_text())
-            if progress.get("check_complete") or progress.get("scan_complete"):
-                continue
+        if not needs_check(home / "jammy-recovery" / case, datetime.now(timezone.utc)):
+            continue
         content = subprocess.check_output([*ssh, REMOTE, "read", name], timeout=15)
         if len(content) > MAX_EVENT_SIZE:
             raise ValueError("Failback receipt exceeds the size limit")

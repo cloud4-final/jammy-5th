@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import runpy
@@ -133,6 +134,33 @@ emit_recovery_check "$2" 10 11
             self.assertFalse(first["check_complete"])
             self.assertEqual(first["a_boundary"]["pending_batches"], ["missing"])
             self.assertTrue(self.run_event()["check_complete"])
+        self.assertEqual(run.call_count, 3)
+
+    def test_arriving_archive_proof_reopens_only_a_fresh_incomplete_scan(self):
+        self.record["a_boundary_capture"] = {
+            "last_b_replay_at_utc": "2026-12-22T06:43:00Z", "captured_at_utc": "2026-12-22T06:50:00Z",
+            "b_lease_epoch": 10, "a_receipts": [{"batch_id": "missing", "processed_at_utc": "2026-12-22T06:43:10Z"}],
+        }
+        seal = {"recovery_id": CASE, "status": "verify_published_b_archive", "plan_sha256": "b" * 64,
+                "live": {"status": "not_needed_b_sealed"}, "production_writes": 0}
+        boundary = {"recovery_id": CASE, "a_lease_epoch": 11, "status": "boundary_archives_required",
+                    "pending_batches": ["missing"], "production_writes": 0}
+        replies = [seal, boundary, {**boundary, "status": "boundary_write_approval_required"}]
+        with patch("subprocess.run", side_effect=[subprocess.CompletedProcess([], 0, json.dumps(reply))
+                                                    for reply in replies]) as run:
+            first = self.run_event()
+            directory = self.state / CASE
+            now = datetime.fromisoformat("2026-12-22T07:00:00+00:00")
+            self.assertIsNone(first["boundary_proof_sha256"])
+            self.assertFalse(RELAY["needs_check"](directory, now))
+            proof = directory / "a-boundary-verified-input.json"
+            proof.write_text("{}")
+            proof.chmod(0o600)
+            self.assertTrue(RELAY["needs_check"](directory, now))
+            self.assertFalse(RELAY["needs_check"](directory, now + timedelta(hours=22)))
+            last = self.run_event()
+            self.assertEqual(last["a_boundary"]["status"], "boundary_write_approval_required")
+            self.assertFalse(RELAY["needs_check"](directory, now))
         self.assertEqual(run.call_count, 3)
 
     def test_incomplete_archive_runs_existing_planner_then_check(self):
