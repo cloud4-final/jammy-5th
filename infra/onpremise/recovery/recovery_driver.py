@@ -160,8 +160,11 @@ def open_a_db():
     config = conninfo_to_dict(path.read_text().strip())
     for key in ("host", "hostaddr", "port", "dbname", "user", "service"):
         config.pop(key, None)
+    port = int(os.environ.get("JAMMY_RECOVERY_A_TUNNEL_PORT", "15432"))
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid A database tunnel port")
     return psycopg.connect(
-        **dict(config, host="127.0.0.1", hostaddr="127.0.0.1", port=15432,
+        **dict(config, host="127.0.0.1", hostaddr="127.0.0.1", port=port,
                dbname="jammy", user="jammy_reader", connect_timeout=5,
                options="-c default_transaction_read_only=on -c statement_timeout=8000 -c lock_timeout=1000"),
     )
