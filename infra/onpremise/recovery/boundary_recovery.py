@@ -6,6 +6,7 @@ import json
 from math import isfinite
 import os
 import re
+import stat
 
 
 PROFILES = {"solar", "ess", "datacenter"}
@@ -13,6 +14,28 @@ HASH = re.compile(r"[a-f0-9]{64}")
 BATCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}")
 WINDOW_LIMIT = timedelta(minutes=15)
 RECEIPT_LIFETIME = timedelta(hours=22)
+ARCHIVE_PROOF = "a-boundary-verified-input.json"
+ARCHIVE_PROOF_LIMIT = 8 << 20
+
+
+def read_archive_proof(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > ARCHIVE_PROOF_LIMIT):
+            raise ValueError("The archive proof must be a bounded private file")
+        content = stream.read(ARCHIVE_PROOF_LIMIT + 1)
+    if len(content) > ARCHIVE_PROOF_LIMIT:
+        raise ValueError("The archive proof exceeded its size limit")
+    return content
+
+
+def archive_proof_fingerprint(directory):
+    try:
+        return sha256(read_archive_proof(directory / ARCHIVE_PROOF)).hexdigest()
+    except (OSError, ValueError):
+        return None
 
 
 def captured_digest(record):
@@ -145,12 +168,14 @@ def qualify(event, present, path, now):
     result = {"recovery_id": event["recovery_id"], "a_lease_epoch": event["a_lease_epoch"],
               "status": "boundary_archives_required" if missing else "boundary_no_change",
               "checked_batches": len(captured), "pending_batches": sorted(missing), "production_writes": 0}
-    if not missing or not path.exists():
+    if not missing:
         return result
-    info = path.stat()
-    if path.is_symlink() or not path.is_file() or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 8 << 20:
-        raise ValueError("The archive proof must be a bounded private file")
-    proof = json.loads(path.read_bytes())
+    try:
+        proof = json.loads(read_archive_proof(path))
+    except FileNotFoundError:
+        return result
+    except OSError as error:
+        raise ValueError("The archive proof could not be read safely") from error
     if set(proof) != {"boundary", "archived_events", "b_batches_checked", "b_batches_present"}:
         raise ValueError("Unexpected archive proof keys")
     seen, in_b = proof["b_batches_checked"], proof["b_batches_present"]

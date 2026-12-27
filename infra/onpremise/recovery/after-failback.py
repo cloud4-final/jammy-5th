@@ -12,6 +12,8 @@ import subprocess
 import sys
 from tempfile import NamedTemporaryFile
 
+from boundary_recovery import archive_proof_fingerprint
+
 ID = re.compile(r"switchover-\d{8}-\d{6}")
 HASH = re.compile(r"[a-f0-9]{64}")
 WAITING = "waiting_for_verified_inputs"
@@ -196,6 +198,7 @@ def run(path, state_root, installation):
                 result = {"status": "check_blocked", "reason": type(error).__name__}
         if event.get("a_boundary_capture"):
             write_json(case_dir / "a-boundary-capture.json", event)
+            result["boundary_proof_sha256"] = archive_proof_fingerprint(case_dir)
             try:
                 process = subprocess.run(
                     [str(installation / "check"), case, str(event["a_lease_epoch"]), "--boundary"],

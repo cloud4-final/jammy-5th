@@ -104,7 +104,7 @@ def main():
     if args.command == "check-boundary":
         from datetime import datetime, timezone
 
-        from boundary_recovery import captured_batches, qualify
+        from boundary_recovery import ARCHIVE_PROOF, captured_batches, qualify
         from recovery_driver import check_a_db, open_a_db
 
         event_path = Path.home() / "jammy-recovery" / args.recovery_id / "a-boundary-capture.json"
@@ -121,7 +121,7 @@ def main():
                 "SELECT batch_id FROM jammy.processed_batches WHERE consumer = %s AND batch_id = ANY(%s)",
                 ("processor", sorted(ids)),
             )}
-        print(json.dumps(qualify(event, present, directory / "a-boundary-verified-input.json", observed)))
+        print(json.dumps(qualify(event, present, directory / ARCHIVE_PROOF, observed)))
         return 0
     with ExitStack() as stack:
         for site in ("B", "A"):
